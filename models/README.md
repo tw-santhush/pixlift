@@ -1,0 +1,36 @@
+# PixLift models
+
+PixLift uses Real-ESRGAN models converted to ONNX. The `.onnx` binaries are **not** committed to this repository (see `.gitignore`); download them into this folder.
+
+The Real-ESRGAN weights are licensed under **BSD-3-Clause**. Keep this attribution and the license text with any copy or redistribution of the weights.
+
+## Model contract
+
+All models used by PixLift follow the same contract:
+
+- Input: float32 `[1, 3, H, W]`, RGB, range `0.0..=1.0`, NCHW, dynamic H/W.
+- Output: float32 `[1, 3, 4*H, 4*W]`, RGB, range clamped to `0.0..=1.0` before converting to `u8`.
+- Uppercase RGB channel order. Alpha is not handled by the model (see `src/upscaler.rs`).
+
+## Verified sources
+
+### General photos and video — `realesr-general-x4v3`
+
+- Source: https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx
+- License: BSD-3-Clause (Real-ESRGAN weights)
+- ONNX details: dynamic axes, opset 17, 4x scale.
+- Variants: FP32 (4.9 MB) and FP16-weight (2.4 MB).
+
+### 2D, anime, and fast video — `realesr-animevideov3`
+
+- Source: https://huggingface.co/Tomoali/realesr-animevideov3-onnx
+- License: BSD-3-Clause (Real-ESRGAN weights)
+- ONNX details: dynamic axes, 4x scale.
+
+## Usage
+
+Place an `.onnx` file in this folder (for example `models/realesr-general-x4v3.onnx`) and run:
+
+```powershell
+cargo run -- upscale --input input.png --output out.png --model models/realesr-general-x4v3.onnx --scale 2 --gpu auto
+```

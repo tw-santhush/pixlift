@@ -1,0 +1,14 @@
+[package]
+name = "pixlift"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Fast native Windows image and video upscaler using tiny Real-ESRGAN ONNX models via ONNX Runtime + DirectML"
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["directml", "download-binaries", "copy-dylibs"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

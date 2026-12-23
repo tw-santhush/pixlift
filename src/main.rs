@@ -1,0 +1,304 @@
+mod gpu;
+mod tiling;
+mod upscaler;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use upscaler::Device;
+
+const USAGE: &str = "\
+PixLift - fast native image upscaling with Real-ESRGAN ONNX models
+
+USAGE:
+  pixlift list-gpus [--json]
+  pixlift upscale --input <path> --output <path> --model <onnx_path>
+                  [--scale 2|4] [--tile 256] [--overlap 16] [--gpu <id|auto|cpu>]
+  pixlift help
+
+COMMANDS:
+  list-gpus   List DXGI adapters and mark the recommended dedicated GPU
+              (add --json for machine-readable output)
+  upscale     Upscale one image with a Real-ESRGAN 4x ONNX model
+  help        Show this help
+
+OPTIONS for upscale:
+  --input <path>     Input image (png, jpeg, webp, bmp, tiff)
+  --output <path>    Output image path
+  --model <onnx>     Path to the Real-ESRGAN .onnx model
+  --scale <2|4>      Output scale factor (default: 4)
+  --tile <pixels>    Model tile size (default: 256)
+  --overlap <pixels> Tile overlap margin (default: 16)
+  --gpu <id|auto|cpu> GPU adapter id from list-gpus, auto, or cpu (default: auto)
+";
+
+enum Command {
+    Help,
+    ListGpus { json: bool },
+    Upscale(UpscaleArgs),
+}
+
+struct UpscaleArgs {
+    input: PathBuf,
+    output: PathBuf,
+    model: PathBuf,
+    scale: u32,
+    tile: usize,
+    overlap: usize,
+    gpu: Device,
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match parse_args(&args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("Error: {message}\n");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let result = match command {
+        Command::Help => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        Command::ListGpus { json } => run_list_gpus(json),
+        Command::Upscale(args) => run_upscale(args),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
+    let Some(first) = args.first() else {
+        return Err("No command given.".to_string());
+    };
+    match first.as_str() {
+        "help" | "-h" | "--help" => Ok(Command::Help),
+        "list-gpus" => match args.get(1).map(String::as_str) {
+            None => Ok(Command::ListGpus { json: false }),
+            Some("--json") if args.len() == 2 => Ok(Command::ListGpus { json: true }),
+            Some(other) => Err(format!("Unexpected argument for list-gpus: {other}")),
+        },
+        "upscale" => parse_upscale_args(&args[1..]).map(Command::Upscale),
+        other => Err(format!("Unknown command: {other}")),
+    }
+}
+
+fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut model: Option<PathBuf> = None;
+    let mut scale: u32 = 4;
+    let mut tile: usize = 256;
+    let mut overlap: usize = 16;
+    let mut gpu: Device = Device::Auto;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-h" || arg == "--help" {
+            return Err("Use `pixlift help` to see usage.".to_string());
+        }
+
+        // Support both `--flag value` and `--flag=value`.
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let takes_value = matches!(
+            flag,
+            "--input" | "--output" | "--model" | "--scale" | "--tile" | "--overlap" | "--gpu"
+        );
+        if !takes_value {
+            return Err(format!("Unknown argument: {arg}"));
+        }
+
+        let value = match inline_value {
+            Some(value) => value,
+            None => {
+                i += 1;
+                match args.get(i) {
+                    Some(value) => value.clone(),
+                    None => return Err(format!("Option {flag} needs a value")),
+                }
+            }
+        };
+
+        match flag {
+            "--input" => input = Some(PathBuf::from(value)),
+            "--output" => output = Some(PathBuf::from(value)),
+            "--model" => model = Some(PathBuf::from(value)),
+            "--scale" => {
+                scale = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --scale value: {value} (expected 2 or 4)"))?;
+                if scale != 2 && scale != 4 {
+                    return Err(format!("Invalid --scale value: {value} (expected 2 or 4)"));
+                }
+            }
+            "--tile" => {
+                tile = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --tile value: {value} (expected a positive integer)"))?;
+                if tile == 0 {
+                    return Err("--tile must be greater than 0".to_string());
+                }
+            }
+            "--overlap" => {
+                overlap = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --overlap value: {value} (expected a non-negative integer)"))?;
+            }
+            "--gpu" => {
+                gpu = match value.as_str() {
+                    "auto" => Device::Auto,
+                    "cpu" => Device::Cpu,
+                    other => match other.parse::<i32>() {
+                        Ok(id) if id >= 0 => Device::DirectMl(id),
+                        _ => {
+                            return Err(format!(
+                                "Invalid --gpu value: {other} (expected a GPU id from list-gpus, auto, or cpu)"
+                            ))
+                        }
+                    },
+                };
+            }
+            _ => unreachable!("flag list and match arms are kept in sync"),
+        }
+        i += 1;
+    }
+
+    if overlap * 2 >= tile {
+        return Err(format!(
+            "--overlap ({overlap}) must be less than half of --tile ({tile})"
+        ));
+    }
+
+    let input = input.ok_or_else(|| "Missing required option --input".to_string())?;
+    let output = output.ok_or_else(|| "Missing required option --output".to_string())?;
+    let model = model.ok_or_else(|| "Missing required option --model".to_string())?;
+
+    Ok(UpscaleArgs {
+        input,
+        output,
+        model,
+        scale,
+        tile,
+        overlap,
+        gpu,
+    })
+}
+
+fn run_list_gpus(json: bool) -> Result<()> {
+    let gpus = gpu::enumerate_gpus().context("Failed to enumerate DXGI adapters")?;
+    let recommended = gpu::recommended_gpu(&gpus);
+
+    if json {
+        let out = serde_json::json!({
+            "gpus": gpus,
+            "recommended_device_id": recommended.map(|r| r.device_id),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    if gpus.is_empty() {
+        println!("No DXGI adapters found.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<4} {:<44} {:>10}  {:<8} {}",
+        "ID", "NAME", "VRAM (MB)", "SOFTWARE", "RECOMMENDED"
+    );
+    for adapter in &gpus {
+        let is_recommended = recommended
+            .map(|r| r.device_id == adapter.device_id)
+            .unwrap_or(false);
+        println!(
+            "{:<4} {:<44} {:>10}  {:<8} {}",
+            adapter.device_id,
+            truncate(&adapter.name, 44),
+            adapter.dedicated_vram_mb,
+            if adapter.is_software { "yes" } else { "no" },
+            if is_recommended { "* yes" } else { "" }
+        );
+    }
+    if let Some(rec) = recommended {
+        println!(
+            "\nRecommended: device {} - {} ({} MB VRAM)",
+            rec.device_id, rec.name, rec.dedicated_vram_mb
+        );
+    }
+    Ok(())
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn run_upscale(args: UpscaleArgs) -> Result<()> {
+    let started = Instant::now();
+
+    if !args.input.is_file() {
+        return Err(anyhow::anyhow!(
+            "Input image not found: {}",
+            args.input.display()
+        ));
+    }
+    if !args.model.is_file() {
+        return Err(anyhow::anyhow!(
+            "Model file not found: {}",
+            args.model.display()
+        ));
+    }
+
+    let input = image::open(&args.input)
+        .with_context(|| format!("Failed to open input image '{}'", args.input.display()))?;
+    println!(
+        "Input:  {} ({}x{})",
+        args.input.display(),
+        input.width(),
+        input.height()
+    );
+
+    let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
+    println!("Device: {}", engine.device_label());
+
+    let result = {
+        let mut progress = |done: usize, total: usize| {
+            eprint!("\rProcessing tile {done}/{total}");
+        };
+        engine.upscale(&input, args.scale, args.tile, args.overlap, &mut progress)
+    };
+    eprintln!();
+    let output = result?;
+
+    upscaler::save_image(&output, &args.output)
+        .with_context(|| format!("Failed to save output image '{}'", args.output.display()))?;
+    println!(
+        "Output: {} ({}x{})",
+        args.output.display(),
+        output.width(),
+        output.height()
+    );
+    println!("Done in {:.2}s", started.elapsed().as_secs_f64());
+    Ok(())
+}
