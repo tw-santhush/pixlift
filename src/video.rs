@@ -1,9 +1,10 @@
 //! Zero-temp-file FFmpeg video pipeline for PixLift.
 //!
 //! Decoded frames come out of `ffmpeg`'s `stdout` as raw `rgb24`, go through
-//! the RGB-only upscale path ([`Engine::upscale_rgb_cancellable`]), and are
-//! written straight into the encoder's `stdin`. No temporary PNG frames touch
-//! the disk.
+//! the RGB-only upscale path ([`Engine::upscale_rgb_model_scale_into`]), and
+//! are written straight into the encoder's `stdin`. No temporary PNG frames
+//! touch the disk. Decode, inference, and encode run on separate threads with
+//! bounded queues that recycle frame buffers.
 //!
 //! * Binary discovery: system `PATH` first (for both `ffmpeg` and `ffprobe`),
 //!   then the sidecar location next to the executable (`ffmpeg-sidecar` 2.7
@@ -20,13 +21,14 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use image::RgbaImage;
 use serde_json::Value;
 
-use crate::upscaler::{Engine, UpscaleRgbOutcome};
+use crate::upscaler::{Engine, FrameTimings, MODEL_SCALE};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -741,11 +743,32 @@ pub fn decoder_args(input: &Path) -> Vec<String> {
     ]
 }
 
+/// FFmpeg `scale` filter used when the pipe carries the model's native 4x
+/// frame but the output is smaller (2x). Returns `None` when the pipe size
+/// already matches the output size.
+pub fn scale_filter(
+    pipe_width: u32,
+    pipe_height: u32,
+    out_width: u32,
+    out_height: u32,
+) -> Option<String> {
+    if pipe_width == out_width && pipe_height == out_height {
+        None
+    } else {
+        Some(format!("scale={out_width}:{out_height}:flags=lanczos"))
+    }
+}
+
 /// Encoder arguments (without the program name). Input 0 is the upscaled raw
-/// `rgb24` pipe; input 1 is the original file, used only for optional audio.
+/// `rgb24` pipe at `pipe_width` x `pipe_height` (always the model's 4x
+/// size); input 1 is the original file, used only for optional audio. When
+/// the pipe size differs from the final `out_width` x `out_height`, FFmpeg
+/// downsizes with `-vf scale=...:flags=lanczos` inside its own process.
 #[allow(clippy::too_many_arguments)]
 pub fn encoder_args(
     input: &Path,
+    pipe_width: u32,
+    pipe_height: u32,
     out_width: u32,
     out_height: u32,
     frame_rate: &str,
@@ -765,7 +788,7 @@ pub fn encoder_args(
         "-pix_fmt".to_string(),
         "rgb24".to_string(),
         "-s".to_string(),
-        format!("{out_width}x{out_height}"),
+        format!("{pipe_width}x{pipe_height}"),
         "-r".to_string(),
         frame_rate.to_string(),
         "-i".to_string(),
@@ -777,6 +800,10 @@ pub fn encoder_args(
         "-map".to_string(),
         "1:a?".to_string(),
     ];
+    if let Some(filter) = scale_filter(pipe_width, pipe_height, out_width, out_height) {
+        args.push("-vf".to_string());
+        args.push(filter);
+    }
     match settings.encoder {
         ResolvedEncoder::Nvenc => args.extend(
             [
@@ -1171,8 +1198,10 @@ fn read_frame<R: Read>(reader: &mut R, buffer: &mut [u8]) -> std::io::Result<boo
 /// Stream a video through the loaded [`Engine`] and encode the result.
 ///
 /// The same `Engine` session is reused for every frame. Frames flow
-/// `ffmpeg stdout -> rgb24 -> Engine::upscale_rgb_cancellable -> rgb24 ->
-/// ffmpeg stdin` with no temporary image files. The encoder writes to a
+/// `ffmpeg stdout -> rgb24 -> Engine::upscale_rgb_model_scale_into -> rgb24 ->
+/// ffmpeg stdin` with no temporary image files. Frames are piped at the
+/// model's 4x size; at 2x FFmpeg's `scale` filter downsizes, so Rust never
+/// runs Lanczos. The encoder writes to a
 /// `.pixlift_tmp` sibling file that is renamed to `output` only when both
 /// FFmpeg processes exit with status `0`.
 #[allow(clippy::too_many_arguments)]
@@ -1192,9 +1221,6 @@ pub fn upscale_video(
     if scale != 2 && scale != 4 {
         bail!("Scale must be 2 or 4 (got {scale})");
     }
-    if tile_size == 0 {
-        bail!("Tile size must be greater than 0");
-    }
     if !input.is_file() {
         bail!("Input video not found: {}", input.display());
     }
@@ -1209,6 +1235,17 @@ pub fn upscale_video(
         .height
         .checked_mul(scale)
         .ok_or_else(|| anyhow!("Output height is too large"))?;
+    // Frames sent to FFmpeg are always at the model's native 4x size. For 2x
+    // output FFmpeg's `scale` filter downsizes, so Rust never runs Lanczos on
+    // the inference thread.
+    let pipe_w = info
+        .width
+        .checked_mul(MODEL_SCALE as u32)
+        .ok_or_else(|| anyhow!("Model output width is too large"))?;
+    let pipe_h = info
+        .height
+        .checked_mul(MODEL_SCALE as u32)
+        .ok_or_else(|| anyhow!("Model output height is too large"))?;
     if out_w % 2 != 0 || out_h % 2 != 0 {
         bail!("Output dimensions {out_w}x{out_h} must be even for yuv420p encoding");
     }
@@ -1224,10 +1261,10 @@ pub fn upscale_video(
         .checked_mul(info.height as usize)
         .and_then(|pixels| pixels.checked_mul(3))
         .ok_or_else(|| anyhow!("Input frame is too large"))?;
-    let out_frame_bytes = (out_w as usize)
-        .checked_mul(out_h as usize)
+    let pipe_frame_bytes = (pipe_w as usize)
+        .checked_mul(pipe_h as usize)
         .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or_else(|| anyhow!("Output frame is too large"))?;
+        .ok_or_else(|| anyhow!("Model output frame is too large"))?;
 
     if cancel.load(Ordering::Relaxed) {
         return Ok(VideoOutcome::Cancelled);
@@ -1247,6 +1284,8 @@ pub fn upscale_video(
 
     let enc_args = encoder_args(
         input,
+        pipe_w,
+        pipe_h,
         out_w,
         out_h,
         &info.r_frame_rate,
@@ -1294,88 +1333,174 @@ pub fn upscale_video(
     let enc_log = spawn_log_drain(enc_err, "pixlift-ffmpeg-enc");
 
     let total_frames = info.estimated_frames;
-    let mut reader = BufReader::new(dec_out);
-    let mut writer = enc_in;
-    let mut in_buf = vec![0u8; in_frame_bytes];
-    let mut frames: u64 = 0;
-    let mut fatal: Option<anyhow::Error> = None;
-    let mut cancelled = false;
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-        match read_frame(&mut reader, &mut in_buf) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(error) => {
-                fatal = Some(anyhow!(
-                    "Failed to read a decoded frame from FFmpeg: {error}"
-                ));
-                break;
+    // Pipeline with three stages on separate threads and bounded queues:
+    //   1. decoder thread: FFmpeg stdout -> raw rgb24 frames (recycled buffers)
+    //   2. worker (this thread): DirectML inference, one session owner
+    //   3. encoder thread: upscaled frames -> FFmpeg stdin (recycled buffers)
+    // Queue depth 2 keeps RAM flat while decode, inference, and encode overlap.
+    const QUEUE_DEPTH: usize = 2;
+    let (decode_tx, decode_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE_DEPTH);
+    let (enc_tx, enc_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE_DEPTH);
+    let (in_free_tx, in_free_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE_DEPTH * 2);
+    let (out_free_tx, out_free_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE_DEPTH * 2);
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    let abort = AtomicBool::new(false);
+
+    let (frames, mut fatal, cancelled) = std::thread::scope(|scope| {
+        // ---- Decoder thread
+        let dec_err_tx = err_tx.clone();
+        let dec_abort = &abort;
+        scope.spawn(move || {
+            let mut reader = BufReader::new(dec_out);
+            loop {
+                if cancel.load(Ordering::Relaxed) || dec_abort.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut frame = match in_free_rx.try_recv() {
+                    Ok(mut recycled) => {
+                        recycled.resize(in_frame_bytes, 0);
+                        recycled
+                    }
+                    Err(_) => vec![0u8; in_frame_bytes],
+                };
+                match read_frame(&mut reader, &mut frame) {
+                    Ok(true) => {
+                        if decode_tx.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(error) => {
+                        let _ = dec_err_tx.send(format!(
+                            "Failed to read a decoded frame from FFmpeg: {error}"
+                        ));
+                        dec_abort.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
             }
-        }
+            // Dropping `reader` closes the decoder stdout pipe.
+        });
 
-        let rgb_out = match engine.upscale_rgb_cancellable(
-            &in_buf,
-            info.width,
-            info.height,
-            scale,
-            tile_size,
-            overlap,
-            cancel,
-            |_, _| {},
-        ) {
-            Ok(UpscaleRgbOutcome::Completed(rgb)) => rgb,
-            Ok(UpscaleRgbOutcome::Cancelled) => {
+        // ---- Encoder writer thread
+        let enc_err_tx = err_tx.clone();
+        let enc_cancel_abort = &abort;
+        scope.spawn(move || {
+            let mut writer = enc_in;
+            while let Ok(frame) = enc_rx.recv() {
+                if cancel.load(Ordering::Relaxed) || enc_cancel_abort.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Err(error) = writer.write_all(&frame) {
+                    let _ = enc_err_tx.send(format!(
+                        "{} while writing an upscaled frame: {error}",
+                        encoder_failure_summary(settings.encoder, out_w, out_h)
+                    ));
+                    enc_cancel_abort.store(true, Ordering::Relaxed);
+                    break;
+                }
+                // Recycle the buffer for the next upscaled frame.
+                let _ = out_free_tx.try_send(frame);
+            }
+            // Dropping `writer` closes the encoder stdin pipe.
+        });
+
+        // ---- Worker (DirectML owner, runs on this thread)
+        let mut frames: u64 = 0;
+        let mut cancelled = false;
+        let mut fatal: Option<anyhow::Error> = None;
+        let mut out_buf: Vec<u8> = Vec::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
-            Err(error) => {
-                fatal = Some(error.context("Failed to upscale a video frame"));
+            if abort.load(Ordering::Relaxed) {
+                fatal = Some(anyhow!("Video encoding stopped because the encoder failed."));
                 break;
             }
-        };
-        if rgb_out.len() != out_frame_bytes {
-            fatal = Some(anyhow!(
-                "Upscaled frame has {} bytes, expected {out_frame_bytes} for {out_w}x{out_h} rgb24",
-                rgb_out.len()
-            ));
-            break;
-        }
-        if let Err(error) = writer.write_all(&rgb_out) {
-            fatal = Some(anyhow!(
-                "{} while writing an upscaled frame: {error}",
-                encoder_failure_summary(settings.encoder, out_w, out_h)
-            ));
-            break;
+            let in_buf = match decode_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(frame) => frame,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if let Ok(recycled) = out_free_rx.try_recv() {
+                out_buf = recycled;
+            }
+            let completed = match engine.upscale_rgb_model_scale_into(
+                &in_buf,
+                info.width,
+                info.height,
+                tile_size,
+                overlap,
+                cancel,
+                &mut out_buf,
+                None,
+            ) {
+                Ok(completed) => completed,
+                Err(error) => {
+                    let _ = in_free_tx.try_send(in_buf);
+                    fatal = Some(error.context("Failed to upscale a video frame"));
+                    break;
+                }
+            };
+            let _ = in_free_tx.try_send(in_buf);
+            if !completed {
+                cancelled = true;
+                break;
+            }
+            if out_buf.len() != pipe_frame_bytes {
+                fatal = Some(anyhow!(
+                    "Upscaled frame has {} bytes, expected {pipe_frame_bytes} for {pipe_w}x{pipe_h} rgb24",
+                    out_buf.len()
+                ));
+                break;
+            }
+            let frame_to_send = std::mem::take(&mut out_buf);
+            if enc_tx.send(frame_to_send).is_err() {
+                fatal = Some(anyhow!("Video encoding stopped because the encoder failed."));
+                break;
+            }
+            frames += 1;
+            let elapsed = started.elapsed();
+            let elapsed_secs = elapsed.as_secs_f64();
+            let fps = if elapsed_secs > 0.0 {
+                frames as f64 / elapsed_secs
+            } else {
+                0.0
+            };
+            let eta_secs = compute_eta(frames, total_frames, elapsed);
+            on_progress(VideoProgress {
+                frame: frames,
+                total_frames,
+                fps,
+                eta_secs,
+            });
         }
 
-        frames += 1;
-        let elapsed = started.elapsed();
-        let elapsed_secs = elapsed.as_secs_f64();
-        let fps = if elapsed_secs > 0.0 {
-            frames as f64 / elapsed_secs
-        } else {
-            0.0
-        };
-        let eta_secs = compute_eta(frames, total_frames, elapsed);
-        on_progress(VideoProgress {
-            frame: frames,
-            total_frames,
-            fps,
-            eta_secs,
-        });
+        // Close our ends of the queues so the helper threads see EOF.
+        drop(decode_rx);
+        drop(enc_tx);
+        drop(in_free_tx);
+        drop(out_free_rx);
+        drop(err_tx);
+        // On cancel or error, kill both children so a thread blocked on a pipe
+        // read or write returns immediately. The scope joins both threads
+        // before this function continues.
+        if cancelled || fatal.is_some() {
+            kill_child(&mut decoder);
+            kill_child(&mut encoder);
+        }
+        (frames, fatal, cancelled)
+    });
+
+    // Prefer a concrete thread error (decoder read or encoder write failure).
+    if let Some(message) = err_rx.try_iter().next() {
+        fatal = Some(anyhow!(message));
     }
 
-    // Close both pipes before waiting on the children.
-    drop(writer);
-    drop(reader);
-
     if cancelled {
-        kill_child(&mut decoder);
-        kill_child(&mut encoder);
         let _ = decoder.wait();
         let _ = encoder.wait();
         let _ = dec_log.join();
@@ -1385,8 +1510,6 @@ pub fn upscale_video(
     }
 
     if let Some(error) = fatal {
-        kill_child(&mut decoder);
-        kill_child(&mut encoder);
         let _ = decoder.wait();
         let _ = encoder.wait();
         // Join both stderr readers BEFORE building the error so the root
@@ -1459,6 +1582,166 @@ pub fn upscale_video(
         frames,
         elapsed: started.elapsed(),
     }))
+}
+
+// ------------------------------------------------------------------ benchmark
+
+/// Per-stage timing report from [`bench_video`]. Stage values are average
+/// milliseconds per frame; `total_ms` uses wall-clock time per frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BenchReport {
+    pub frames: u64,
+    pub decode_ms: f64,
+    pub pack_ms: f64,
+    pub infer_ms: f64,
+    pub unpack_ms: f64,
+    pub resize_ms: f64,
+    pub write_ms: f64,
+    pub total_ms: f64,
+    pub effective_fps: f64,
+}
+
+fn millis_since(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Decode up to `max_frames` frames from `input`, upscale each one with
+/// `engine`, and return per-stage timings. Nothing is encoded: the `write`
+/// stage writes the finished frame (at the model's 4x size) to a null sink,
+/// so encoding and FFmpeg's own 2x downscale are excluded. `resize_ms` stays
+/// 0 because video frames are never resized in Rust.
+#[allow(clippy::too_many_arguments)]
+pub fn bench_video(
+    engine: &mut Engine,
+    tools: &FfmpegTools,
+    info: &VideoInfo,
+    input: &Path,
+    scale: u32,
+    tile_size: usize,
+    overlap: usize,
+    max_frames: u64,
+) -> Result<BenchReport> {
+    if scale != 2 && scale != 4 {
+        bail!("Scale must be 2 or 4 (got {scale})");
+    }
+    if max_frames == 0 {
+        bail!("--frames must be at least 1");
+    }
+    if !input.is_file() {
+        bail!("Input video not found: {}", input.display());
+    }
+    if info.width == 0 || info.height == 0 {
+        bail!("Video has zero width or height");
+    }
+    let in_frame_bytes = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| anyhow!("Input frame is too large"))?;
+
+    let mut decoder = hidden_command(&tools.ffmpeg)
+        .args(decoder_args(input))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to start FFmpeg decoder '{}'", tools.ffmpeg.display()))?;
+    let (Some(dec_out), Some(dec_err)) = (decoder.stdout.take(), decoder.stderr.take()) else {
+        kill_child(&mut decoder);
+        let _ = decoder.wait();
+        bail!("Failed to open the FFmpeg decoder pipes");
+    };
+    let dec_log = spawn_log_drain(dec_err, "pixlift-bench-dec");
+    let mut reader = BufReader::new(dec_out);
+    let mut in_buf = vec![0u8; in_frame_bytes];
+    let mut out4: Vec<u8> = Vec::new();
+    let mut sink = std::io::sink();
+    let never_cancel = AtomicBool::new(false);
+    let mut frames: u64 = 0;
+    let (mut decode_ms, mut pack_ms, mut infer_ms, mut unpack_ms, mut write_ms) =
+        (0.0, 0.0, 0.0, 0.0, 0.0);
+    let wall_started = Instant::now();
+    let mut read_error: Option<anyhow::Error> = None;
+
+    while frames < max_frames {
+        let started = Instant::now();
+        match read_frame(&mut reader, &mut in_buf) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                read_error = Some(anyhow!(
+                    "Failed to read a decoded frame from FFmpeg: {error}"
+                ));
+                break;
+            }
+        }
+        decode_ms += millis_since(started);
+
+        let mut timings = FrameTimings::default();
+        let completed = engine.upscale_rgb_model_scale_into(
+            &in_buf,
+            info.width,
+            info.height,
+            tile_size,
+            overlap,
+            &never_cancel,
+            &mut out4,
+            Some(&mut timings),
+        )?;
+        if !completed {
+            bail!("Benchmark was cancelled");
+        }
+        pack_ms += timings.pack_ms;
+        infer_ms += timings.infer_ms;
+        unpack_ms += timings.unpack_ms;
+
+        let started = Instant::now();
+        sink.write_all(&out4)
+            .map_err(|error| anyhow!("Failed to write benchmark frame: {error}"))?;
+        write_ms += millis_since(started);
+        frames += 1;
+    }
+
+    drop(reader);
+    if let Some(error) = read_error {
+        kill_child(&mut decoder);
+        let _ = decoder.wait();
+        let dec_tail = dec_log.join().unwrap_or_default();
+        return Err(with_ffmpeg_outputs(error, &dec_tail, ""));
+    }
+    let status = decoder.wait();
+    let dec_tail = dec_log.join().unwrap_or_default();
+    if !matches!(&status, Ok(status) if status.success()) {
+        return Err(with_ffmpeg_outputs(
+            anyhow!("FFmpeg decoder failed while benchmarking '{}'", input.display()),
+            &dec_tail,
+            "",
+        ));
+    }
+    if frames == 0 {
+        return Err(with_ffmpeg_outputs(
+            anyhow!("FFmpeg decoded no frames from '{}'", input.display()),
+            &dec_tail,
+            "",
+        ));
+    }
+
+    let wall_ms = millis_since(wall_started);
+    let count = frames as f64;
+    Ok(BenchReport {
+        frames,
+        decode_ms: decode_ms / count,
+        pack_ms: pack_ms / count,
+        infer_ms: infer_ms / count,
+        unpack_ms: unpack_ms / count,
+        resize_ms: 0.0,
+        write_ms: write_ms / count,
+        total_ms: wall_ms / count,
+        effective_fps: if wall_ms > 0.0 {
+            count / (wall_ms / 1000.0)
+        } else {
+            0.0
+        },
+    })
 }
 
 // ------------------------------------------------------------------ tests
@@ -1632,6 +1915,31 @@ mod tests {
 
     // ---- Encoder CLI arguments
 
+    /// Call `encoder_args` with pipe size equal to output size (no scale).
+    fn encoder_args_same_size(
+        input: &Path,
+        width: u32,
+        height: u32,
+        frame_rate: &str,
+        settings: VideoEncodeSettings,
+        container: OutputContainer,
+        audio_codec: Option<&str>,
+        output: &Path,
+    ) -> Vec<String> {
+        encoder_args(
+            input,
+            width,
+            height,
+            width,
+            height,
+            frame_rate,
+            settings,
+            container,
+            audio_codec,
+            output,
+        )
+    }
+
     fn seq(args: &[String]) -> Vec<&str> {
         args.iter().map(String::as_str).collect()
     }
@@ -1651,7 +1959,7 @@ mod tests {
 
     #[test]
     fn nvenc_args_match_the_required_recipe() {
-        let args = encoder_args(
+        let args = encoder_args_same_size(
             Path::new("input.mp4"),
             320,
             180,
@@ -1683,7 +1991,7 @@ mod tests {
 
     #[test]
     fn x264_args_match_the_required_recipe() {
-        let args = encoder_args(
+        let args = encoder_args_same_size(
             Path::new("clip.mkv"),
             640,
             360,
@@ -1712,7 +2020,7 @@ mod tests {
             (OutputContainer::Mov, true),
             (OutputContainer::Mkv, false),
         ] {
-            let args = encoder_args(
+            let args = encoder_args_same_size(
                 Path::new("in.mp4"),
                 320,
                 180,
@@ -1732,7 +2040,7 @@ mod tests {
 
     #[test]
     fn encoder_args_use_aac_fallback_for_mp4_opus_and_omit_audio_args_when_silent() {
-        let with_opus = encoder_args(
+        let with_opus = encoder_args_same_size(
             Path::new("in.mkv"),
             320,
             180,
@@ -1745,7 +2053,7 @@ mod tests {
         assert!(contains_seq(&with_opus, &["-c:a", "aac", "-b:a", "192k"]));
         assert!(!contains_seq(&with_opus, &["-c:a", "copy"]));
 
-        let silent = encoder_args(
+        let silent = encoder_args_same_size(
             Path::new("in.mp4"),
             320,
             180,
@@ -1758,6 +2066,50 @@ mod tests {
         assert!(!silent.iter().any(|arg| arg == "-c:a"));
         // `-map 1:a?` stays optional, so a silent input still encodes.
         assert!(contains_seq(&silent, &["-map", "1:a?"]));
+    }
+
+    #[test]
+    fn scale_filter_downscales_2x_outputs_with_lanczos() {
+        assert_eq!(
+            scale_filter(2880, 5120, 1440, 2560).as_deref(),
+            Some("scale=1440:2560:flags=lanczos")
+        );
+        assert_eq!(scale_filter(2880, 5120, 2880, 5120), None);
+    }
+
+    #[test]
+    fn encoder_args_pipe_carries_4x_frames_and_scales_for_2x_output() {
+        let args = encoder_args(
+            Path::new("in.mp4"),
+            2880,
+            5120,
+            1440,
+            2560,
+            "30/1",
+            settings(ResolvedEncoder::HevcNvenc, 18),
+            OutputContainer::Mp4,
+            Some("aac"),
+            Path::new("out.mp4"),
+        );
+        assert!(contains_seq(
+            &args,
+            &["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "2880x5120", "-r", "30/1", "-i", "pipe:0"]
+        ));
+        assert!(contains_seq(&args, &["-vf", "scale=1440:2560:flags=lanczos"]));
+        // A 4x output matches the pipe size, so no filter is added.
+        let no_filter = encoder_args(
+            Path::new("in.mp4"),
+            1440,
+            2560,
+            1440,
+            2560,
+            "30/1",
+            settings(ResolvedEncoder::Nvenc, 18),
+            OutputContainer::Mp4,
+            None,
+            Path::new("out.mp4"),
+        );
+        assert!(!no_filter.iter().any(|arg| arg == "-vf"));
     }
 
     #[test]
@@ -1949,7 +2301,7 @@ mod tests {
             (OutputContainer::Mov, true),
             (OutputContainer::Mkv, false),
         ] {
-            let args = encoder_args(
+            let args = encoder_args_same_size(
                 Path::new("input.mp4"),
                 2880,
                 5120,
@@ -1973,7 +2325,7 @@ mod tests {
             );
         }
         // H.264 output never carries the hvc1 tag.
-        let h264 = encoder_args(
+        let h264 = encoder_args_same_size(
             Path::new("input.mp4"),
             640,
             360,

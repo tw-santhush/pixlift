@@ -57,6 +57,30 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "tiff"
 const CRF_MIN: u32 = 14;
 const CRF_MAX: u32 = 28;
 const CRF_DEFAULT: u32 = 18;
+/// Tile Size dropdown options. `0` means Whole Frame (one DirectML call per
+/// frame, no tiling).
+const TILE_OPTIONS: [usize; 6] = [0, 128, 256, 512, 768, 1024];
+/// Dedicated-VRAM threshold (MB) at or above which Whole Frame is the
+/// default tile choice.
+const WHOLE_FRAME_MIN_VRAM_MB: u64 = 6144;
+
+/// Tile Size dropdown label: `"Whole Frame"` for 0, otherwise `"<n> px"`.
+pub fn tile_option_label(tile: usize) -> String {
+    if tile == 0 {
+        "Whole Frame".to_string()
+    } else {
+        format!("{tile} px")
+    }
+}
+
+/// Default tile size for the recommended GPU: Whole Frame (`0`) when it has
+/// at least 6 GB of dedicated VRAM, otherwise 256 px for lower-VRAM GPUs.
+pub fn default_tile_for_vram(vram_mb: Option<u64>) -> usize {
+    match vram_mb {
+        Some(mb) if mb >= WHOLE_FRAME_MIN_VRAM_MB => 0,
+        _ => 256,
+    }
+}
 
 // --------------------------------------------------------- pure UI helpers
 
@@ -622,6 +646,9 @@ impl PixLiftApp {
 
         let gpus = gpu::enumerate_gpus().unwrap_or_default();
         let recommended_id = gpu::recommended_gpu(&gpus).map(|gpu| gpu.device_id);
+        let default_tile = default_tile_for_vram(
+            gpu::recommended_gpu(&gpus).map(|gpu| gpu.dedicated_vram_mb),
+        );
         let models = discover_models();
         let model = pick_default_model(&models);
 
@@ -653,7 +680,7 @@ impl PixLiftApp {
             upscaled_tex: None,
             upscaled_scale: 2,
             scale: 2,
-            tile: 256,
+            tile: default_tile,
             overlap: DEFAULT_OVERLAP,
             running: false,
             cancelling: false,
@@ -1300,18 +1327,20 @@ impl PixLiftApp {
         let mut tile = self.tile;
         ComboBox::from_id_salt("tile_combo")
             .width(full_w)
-            .selected_text(RichText::new(format!("{tile} px")).color(TEXT).size(13.0))
+            .selected_text(RichText::new(tile_option_label(tile)).color(TEXT).size(13.0))
             .show_ui(ui, |ui| {
-                for option in [128usize, 256, 512] {
-                    ui.selectable_value(&mut tile, option, format!("{option} px"));
+                for option in TILE_OPTIONS {
+                    ui.selectable_value(&mut tile, option, tile_option_label(option));
                 }
             });
         self.tile = tile;
-        ui.label(
-            RichText::new(format!("Overlap: {} px", self.overlap))
-                .color(TEXT_FAINT)
-                .size(11.0),
-        );
+        let tile_note = if self.tile == 0 {
+            "Recommended for 720p/1080p on 6+ GB VRAM · falls back to 256 px tiles"
+                .to_string()
+        } else {
+            format!("Overlap: {} px", self.overlap)
+        };
+        ui.label(RichText::new(tile_note).color(TEXT_FAINT).size(11.0));
 
         ui.add_space(16.0);
 
@@ -1391,38 +1420,10 @@ impl PixLiftApp {
         ui.add_space(20.0);
 
         // ---- Actions
-        let can_upscale = !self.running && self.original.is_some() && self.model.is_some();
-        if is_video {
-            if ui
-                .add_enabled(
-                    can_upscale,
-                    flat_button("Preview Frame").min_size(Vec2::new(full_w, 34.0)),
-                )
-                .clicked()
-            {
-                self.start_upscale(&ctx);
-            }
-            ui.add_space(6.0);
-            if ui
-                .add_enabled(
-                    can_upscale,
-                    accent_button("Upscale Video…").min_size(Vec2::new(full_w, 36.0)),
-                )
-                .clicked()
-            {
-                self.start_video_upscale(&ctx);
-            }
-        } else if ui
-            .add_enabled(
-                can_upscale,
-                accent_button("Upscale").min_size(Vec2::new(full_w, 36.0)),
-            )
-            .clicked()
-        {
-            self.start_upscale(&ctx);
-        }
-
         if self.running {
+            // While a run is active, replace the action buttons with the
+            // progress strip and Cancel button so nothing overlaps.
+            self.running_progress(ui, full_w);
             ui.add_space(6.0);
             let label = if self.cancelling { "Cancelling…" } else { "Cancel" };
             if ui
@@ -1435,19 +1436,59 @@ impl PixLiftApp {
                 self.cancel.store(true, Ordering::Relaxed);
                 self.cancelling = true;
             }
-        }
-
-        if !is_video {
-            ui.add_space(6.0);
-            let can_save = self.upscaled.is_some() && !self.running;
-            if ui
+        } else {
+            let can_upscale = self.original.is_some() && self.model.is_some();
+            if is_video {
+                if ui
+                    .add_enabled(
+                        can_upscale,
+                        flat_button("Preview Frame").min_size(Vec2::new(full_w, 34.0)),
+                    )
+                    .clicked()
+                {
+                    self.start_upscale(&ctx);
+                }
+                ui.add_space(6.0);
+                if ui
+                    .add_enabled(
+                        can_upscale,
+                        accent_button("Upscale Video…").min_size(Vec2::new(full_w, 36.0)),
+                    )
+                    .clicked()
+                {
+                    self.start_video_upscale(&ctx);
+                }
+            } else if ui
                 .add_enabled(
-                    can_save,
-                    flat_button("Save As…").min_size(Vec2::new(full_w, 30.0)),
+                    can_upscale,
+                    accent_button("Upscale").min_size(Vec2::new(full_w, 36.0)),
                 )
                 .clicked()
             {
-                self.save_as();
+                self.start_upscale(&ctx);
+            }
+
+            if !is_video {
+                ui.add_space(6.0);
+                let can_save = self.upscaled.is_some();
+                if ui
+                    .add_enabled(
+                        can_save,
+                        flat_button("Save As…").min_size(Vec2::new(full_w, 30.0)),
+                    )
+                    .clicked()
+                {
+                    self.save_as();
+                }
+            }
+
+            if let Some(elapsed) = self.last_elapsed {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Done in {}", format_elapsed(elapsed)))
+                        .color(TEXT_MUTED)
+                        .size(11.0),
+                );
             }
         }
 
@@ -1509,85 +1550,80 @@ impl PixLiftApp {
                 }
                 ui.add_space(6.0);
             }
+        });
+    }
 
-            if self.running {
-                let elapsed = self.started.map(|s| s.elapsed()).unwrap_or_default();
-                if self.video_job_running {
-                    let total = self.video_total;
-                    let fraction = if total > 0 {
-                        (self.video_frame as f32 / total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_width(full_w)
-                            .fill(ACCENT)
-                            .animate(self.phase == Phase::LoadingModel || self.video_frame == 0),
-                    );
-                    let status_text = match self.phase {
-                        Phase::LoadingModel => "Loading model…".to_string(),
-                        _ if self.video_frame == 0 => "Starting FFmpeg…".to_string(),
-                        _ if total > 0 => format!("Frame {} / {}", self.video_frame, total),
-                        _ => format!("Frame {}", self.video_frame),
-                    };
-                    ui.label(RichText::new(status_text).color(TEXT).size(12.0));
-                    if self.video_frame > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "{:.1} fps · ETA {}",
-                                self.video_fps,
-                                video::format_eta(self.video_eta)
-                            ))
-                            .color(TEXT_MUTED)
-                            .size(11.0),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        if let Some(label) = &self.video_encoder_label {
-                            encoder_badge(ui, label);
-                        }
-                        ui.label(
-                            RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
-                                .color(TEXT_MUTED)
-                                .size(11.0),
-                        );
-                    });
-                } else {
-                    let fraction = if self.progress_total > 0 {
-                        self.progress_done as f32 / self.progress_total as f32
-                    } else {
-                        0.0
-                    };
-                    let status_text = match self.phase {
-                        Phase::LoadingModel => "Loading model…".to_string(),
-                        _ if self.progress_total > 0 => format!(
-                            "Tile {} / {}",
-                            self.progress_done.min(self.progress_total),
-                            self.progress_total
-                        ),
-                        _ => "Starting…".to_string(),
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_width(full_w)
-                            .fill(ACCENT),
-                    );
-                    ui.label(RichText::new(status_text).color(TEXT).size(12.0));
-                    ui.label(
-                        RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
-                            .color(TEXT_MUTED)
-                            .size(11.0),
-                    );
-                }
-            } else if let Some(elapsed) = self.last_elapsed {
+    /// Inline progress strip shown in the Actions area while a run is active.
+    fn running_progress(&self, ui: &mut Ui, full_w: f32) {
+        let elapsed = self.started.map(|s| s.elapsed()).unwrap_or_default();
+        if self.video_job_running {
+            let total = self.video_total;
+            let fraction = if total > 0 {
+                (self.video_frame as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_width(full_w)
+                    .fill(ACCENT)
+                    .animate(self.phase == Phase::LoadingModel || self.video_frame == 0),
+            );
+            let status_text = match self.phase {
+                Phase::LoadingModel => "Loading model…".to_string(),
+                _ if self.video_frame == 0 => "Starting FFmpeg…".to_string(),
+                _ if total > 0 => format!("Frame {} / {}", self.video_frame, total),
+                _ => format!("Frame {}", self.video_frame),
+            };
+            ui.label(RichText::new(status_text).color(TEXT).size(12.0));
+            if self.video_frame > 0 {
                 ui.label(
-                    RichText::new(format!("Done in {}", format_elapsed(elapsed)))
+                    RichText::new(format!(
+                        "{:.1} fps · ETA {}",
+                        self.video_fps,
+                        video::format_eta(self.video_eta)
+                    ))
+                    .color(TEXT_MUTED)
+                    .size(11.0),
+                );
+            }
+            ui.horizontal(|ui| {
+                if let Some(label) = &self.video_encoder_label {
+                    encoder_badge(ui, label);
+                }
+                ui.label(
+                    RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
                         .color(TEXT_MUTED)
                         .size(11.0),
                 );
-            }
-        });
+            });
+        } else {
+            let fraction = if self.progress_total > 0 {
+                self.progress_done as f32 / self.progress_total as f32
+            } else {
+                0.0
+            };
+            let status_text = match self.phase {
+                Phase::LoadingModel => "Loading model…".to_string(),
+                _ if self.progress_total > 0 => format!(
+                    "Tile {} / {}",
+                    self.progress_done.min(self.progress_total),
+                    self.progress_total
+                ),
+                _ => "Starting…".to_string(),
+            };
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_width(full_w)
+                    .fill(ACCENT),
+            );
+            ui.label(RichText::new(status_text).color(TEXT).size(12.0));
+            ui.label(
+                RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
+                    .color(TEXT_MUTED)
+                    .size(11.0),
+            );
+        }
     }
 
     // -------------------------------------------------------------- canvas
@@ -2569,6 +2605,24 @@ mod tests {
         assert_eq!(encoder_choice_label(VideoEncoder::HevcNvenc), "HEVC NVENC (hevc_nvenc)");
         assert_eq!(encoder_choice_label(VideoEncoder::X264), "x264 (libx264)");
         assert_eq!(encoder_short_label(VideoEncoder::HevcNvenc), "HEVC NVENC");
+    }
+
+    #[test]
+    fn tile_options_include_whole_frame_and_large_tiles() {
+        assert_eq!(TILE_OPTIONS, [0, 128, 256, 512, 768, 1024]);
+        assert_eq!(tile_option_label(0), "Whole Frame");
+        assert_eq!(tile_option_label(128), "128 px");
+        assert_eq!(tile_option_label(512), "512 px");
+        assert_eq!(tile_option_label(1024), "1024 px");
+    }
+
+    #[test]
+    fn default_tile_is_whole_frame_only_for_six_gb_or_more() {
+        assert_eq!(default_tile_for_vram(Some(8188)), 0);
+        assert_eq!(default_tile_for_vram(Some(6144)), 0);
+        assert_eq!(default_tile_for_vram(Some(4096)), 256);
+        assert_eq!(default_tile_for_vram(Some(128)), 256);
+        assert_eq!(default_tile_for_vram(None), 256);
     }
 
     #[test]

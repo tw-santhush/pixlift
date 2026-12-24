@@ -21,6 +21,18 @@ All models used by PixLift follow the same contract:
 - ONNX details: dynamic axes, opset 17, 4x scale.
 - Variants: FP32 (4.9 MB) and FP16-weight (2.4 MB).
 
+#### Recommended for NVIDIA / AMD GPUs: FP16 weights
+
+- File: `onnx/model_fp16.onnx` from the source repo, saved as
+  `models/realesr-general-x4v3-fp16.onnx` (about 2.3 MiB, 2,444,980 bytes).
+- The weights are stored in FP16 for faster DirectML inference, while the
+  input and output tensors stay float32. It is a drop-in replacement: no code
+  changes are needed, and it follows the same model contract below.
+- Direct download:
+  https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx/resolve/main/onnx/model_fp16.onnx
+- Use `models/realesr-general-x4v3.onnx` (FP32) when you want the reference
+  weights or run on CPU.
+
 ### 2D, anime, and fast video — `realesr-animevideov3`
 
 - Source: https://huggingface.co/Tomoali/realesr-animevideov3-onnx

@@ -15,6 +15,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -22,14 +23,19 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, RgbImage, RgbaImage};
 use ort::environment::Environment;
 use ort::ep;
+use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 
 use crate::gpu;
-use crate::tiling::{plan_tiles, stitch_tile_rgb};
+use crate::tiling::{plan_tiles, stitch_tile_rgb, Tile};
 
 /// Native upscale factor of the Real-ESRGAN models used by PixLift.
 pub const MODEL_SCALE: usize = 4;
+
+/// Tile size used when Whole Frame inference fails and the engine falls back
+/// to tiled inference.
+const WHOLE_FRAME_FALLBACK_TILE: usize = 256;
 
 /// Result of a cancellable upscale.
 pub enum UpscaleOutcome {
@@ -40,15 +46,28 @@ pub enum UpscaleOutcome {
     Cancelled,
 }
 
-/// Result of a cancellable RGB-only upscale (video frames).
-///
-/// The buffer is interleaved RGB with `ceil(width * scale)` x
-/// `ceil(height * scale)` pixels (always exact for scale 2 and 4).
-pub enum UpscaleRgbOutcome {
-    /// The upscaled RGB frame, kept in memory for piping to FFmpeg.
-    Completed(Vec<u8>),
-    /// The cancel flag was set before all tiles finished. No output was built.
-    Cancelled,
+/// Per-stage timings for one RGB frame, in milliseconds. Tiled frames
+/// accumulate every tile's time into these fields.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameTimings {
+    /// Packing RGB `u8` into the NCHW float32 input tensor.
+    pub pack_ms: f64,
+    /// Model inference (session run + reading the output tensor).
+    pub infer_ms: f64,
+    /// Clamping and converting the output tensor to interleaved RGB `u8`.
+    pub unpack_ms: f64,
+    /// CPU downscale of the 4x model output (still-image 2x path).
+    pub resize_ms: f64,
+}
+
+impl FrameTimings {
+    /// Add `other` into `self`.
+    pub fn add(&mut self, other: &FrameTimings) {
+        self.pack_ms += other.pack_ms;
+        self.infer_ms += other.infer_ms;
+        self.unpack_ms += other.unpack_ms;
+        self.resize_ms += other.resize_ms;
+    }
 }
 
 /// Device selection for inference.
@@ -87,6 +106,14 @@ pub struct Engine {
     input_name: String,
     output_name: String,
     device_label: String,
+    /// Reusable NCHW float32 input buffer. Keeps tile/frame packing free of
+    /// per-call heap allocations.
+    nchw: Vec<f32>,
+    /// Reusable unpacked RGB buffer for one tile.
+    tile_rgb: Vec<u8>,
+    /// Set when a Whole Frame inference failed, so later frames go straight
+    /// to the tiled fallback instead of retrying a failing allocation.
+    whole_frame_failed: bool,
 }
 
 impl Engine {
@@ -163,6 +190,9 @@ impl Engine {
             input_name,
             output_name,
             device_label,
+            nchw: Vec::new(),
+            tile_rgb: Vec::new(),
+            whole_frame_failed: false,
         })
     }
 
@@ -203,31 +233,27 @@ impl Engine {
         }
     }
 
-    /// Upscale a raw interleaved `rgb24` frame (no alpha channel) by `scale`
-    /// (2 or 4) using overlapping tiles.
+    /// Upscale a raw interleaved `rgb24` frame (the video fast path, no
+    /// alpha channel) into `out` at the model's native 4x scale. `out` is
+    /// resized to `width * 4` x `height * 4` RGB. For 2x video output the
+    /// caller pipes the 4x frame to FFmpeg and lets FFmpeg's `scale` filter
+    /// downsize it; Rust never runs Lanczos on video frames.
     ///
-    /// This is the fast path for video frames: it skips the alpha bleed and
-    /// the RGBA split/compose work, and reuses the same tile planner, model
-    /// call, and stitching helpers as [`Engine::upscale`]. The returned
-    /// buffer is interleaved `rgb24` at `width * scale` x `height * scale`.
-    ///
-    /// `on_tile` is called with `(tiles_done, tiles_total)` after each tile.
-    /// The cancel flag is checked before each tile. When it is set, the call
-    /// returns [`UpscaleRgbOutcome::Cancelled`] without building an output.
-    pub fn upscale_rgb_cancellable(
+    /// `tile_size == 0` uses Whole Frame mode (one inference call per
+    /// frame). `timings` collects per-stage milliseconds when given. Returns
+    /// `Ok(false)` when the cancel flag is set before all tiles finish.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upscale_rgb_model_scale_into(
         &mut self,
         rgb: &[u8],
         width: u32,
         height: u32,
-        scale: u32,
         tile_size: usize,
         overlap: usize,
         cancel: &AtomicBool,
-        mut on_tile: impl FnMut(usize, usize),
-    ) -> Result<UpscaleRgbOutcome> {
-        if scale != 2 && scale != 4 {
-            return Err(anyhow!("Scale must be 2 or 4 (got {scale})"));
-        }
+        out: &mut Vec<u8>,
+        timings: Option<&mut FrameTimings>,
+    ) -> Result<bool> {
         let width = width as usize;
         let height = height as usize;
         if width == 0 || height == 0 {
@@ -241,41 +267,24 @@ impl Engine {
             ));
         }
         if cancel.load(Ordering::Relaxed) {
-            return Ok(UpscaleRgbOutcome::Cancelled);
+            return Ok(false);
         }
-
-        // Same tiling, NCHW packing, clamping and stitching as images.
-        let Some(rgb4) = self.run_tiled(
+        let mut local = FrameTimings::default();
+        let completed = self.run_model_into(
             &rgb[..frame_bytes],
             width,
             height,
             tile_size,
             overlap,
             Some(cancel),
-            &mut on_tile,
-        )? else {
-            return Ok(UpscaleRgbOutcome::Cancelled);
-        };
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(UpscaleRgbOutcome::Cancelled);
+            &mut |_, _| {},
+            out,
+            &mut local,
+        )?;
+        if let Some(timings) = timings {
+            timings.add(&local);
         }
-
-        let scale = scale as usize;
-        let out_w = width * scale;
-        let out_h = height * scale;
-        let final_rgb = if scale == 2 {
-            resize_rgb(
-                &rgb4,
-                width * MODEL_SCALE,
-                height * MODEL_SCALE,
-                out_w,
-                out_h,
-                FilterType::Lanczos3,
-            )
-        } else {
-            rgb4
-        };
-        Ok(UpscaleRgbOutcome::Completed(final_rgb))
+        Ok(completed)
     }
 
     /// Shared implementation. Returns `Ok(None)` when cancelled.
@@ -304,7 +313,9 @@ impl Engine {
         }
 
         let prepared = prepare_rgb_and_alpha(rgba.as_raw(), width, height);
-        let Some(rgb4) = self.run_tiled(
+        let mut timings = FrameTimings::default();
+        let mut rgb4: Vec<u8> = Vec::new();
+        let completed = self.run_model_into(
             &prepared.rgb,
             width,
             height,
@@ -312,9 +323,12 @@ impl Engine {
             overlap,
             Some(cancel),
             progress,
-        )? else {
+            &mut rgb4,
+            &mut timings,
+        )?;
+        if !completed {
             return Ok(None);
-        };
+        }
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -348,10 +362,18 @@ impl Engine {
         }
     }
 
-    /// Run the model over the whole image tile by tile, returning a 4x RGB
-    /// buffer with overlap margins cropped away. Returns `Ok(None)` when
-    /// cancelled between tiles.
-    fn run_tiled(
+    /// Run the model over the frame and write the 4x RGB result into `out`.
+    ///
+    /// `tile_size == 0` selects Whole Frame mode: one DirectML call for the
+    /// full `[1, 3, H, W]` frame. If that call fails (for example a VRAM
+    /// allocation failure), the engine falls back to 256 px tiles and
+    /// remembers the fallback for later frames. Any other `tile_size` runs
+    /// the padded tiled path where every DirectML call sees the same static
+    /// `[1, 3, tile_size, tile_size]` tensor shape.
+    ///
+    /// Returns `Ok(false)` when cancelled.
+    #[allow(clippy::too_many_arguments)]
+    fn run_model_into(
         &mut self,
         rgb: &[u8],
         width: usize,
@@ -360,8 +382,114 @@ impl Engine {
         overlap: usize,
         cancel: Option<&AtomicBool>,
         progress: &mut dyn FnMut(usize, usize),
-    ) -> Result<Option<Vec<u8>>> {
-        let tiles = plan_tiles(width, height, tile_size, overlap);
+        out: &mut Vec<u8>,
+        timings: &mut FrameTimings,
+    ) -> Result<bool> {
+        if tile_size == 0 {
+            if !self.whole_frame_failed {
+                match self.run_whole_frame(rgb, width, height, cancel, progress, out, timings) {
+                    Ok(completed) => return Ok(completed),
+                    Err(error) => {
+                        // Remember the failure so video frames do not retry a
+                        // failing large allocation on every frame.
+                        self.whole_frame_failed = true;
+                        eprintln!(
+                            "warning: Whole Frame inference failed ({error:#}); falling back to {WHOLE_FRAME_FALLBACK_TILE} px tiles"
+                        );
+                    }
+                }
+            }
+            return self.run_tiled_model(
+                rgb,
+                width,
+                height,
+                WHOLE_FRAME_FALLBACK_TILE,
+                overlap,
+                cancel,
+                progress,
+                out,
+                timings,
+            );
+        }
+        self.run_tiled_model(
+            rgb,
+            width,
+            height,
+            tile_size,
+            overlap,
+            cancel,
+            progress,
+            out,
+            timings,
+        )
+    }
+
+    /// Whole Frame mode: pack the full frame, run one inference on
+    /// `[1, 3, height, width]`, and unpack straight into `out`.
+    fn run_whole_frame(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        cancel: Option<&AtomicBool>,
+        progress: &mut dyn FnMut(usize, usize),
+        out: &mut Vec<u8>,
+        timings: &mut FrameTimings,
+    ) -> Result<bool> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Ok(false);
+        }
+        let in_floats = width * height * 3;
+        if self.nchw.len() < in_floats {
+            self.nchw.resize(in_floats, 0.0);
+        }
+        let pack_started = Instant::now();
+        pack_nchw_rgb_into(rgb, width, height, &mut self.nchw[..in_floats]);
+        timings.pack_ms += millis_since(pack_started);
+
+        let out_w = width * MODEL_SCALE;
+        let out_h = height * MODEL_SCALE;
+        out.resize(out_w * out_h * 3, 0);
+        progress(0, 1);
+
+        let mut unpack_ms = 0.0;
+        let infer_ms = run_session_tensor(
+            &mut self.session,
+            &self.input_name,
+            &self.output_name,
+            &self.nchw[..in_floats],
+            width,
+            height,
+            |data, src_w, src_h| {
+                let unpack_started = Instant::now();
+                unpack_nchw_region_into(data, src_w, src_h, out, out_w, out_h);
+                unpack_ms = millis_since(unpack_started);
+            },
+        )?;
+        timings.infer_ms += infer_ms;
+        timings.unpack_ms += unpack_ms;
+        progress(1, 1);
+        Ok(true)
+    }
+
+    /// Tiled mode: every tile is packed with edge-replicated padding to an
+    /// exact `tile_size x tile_size` input tensor so DirectML always sees the
+    /// same static shape. Only the valid (unpadded) 4x region of each tile is
+    /// unpacked and stitched.
+    #[allow(clippy::too_many_arguments)]
+    fn run_tiled_model(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        tile_size: usize,
+        overlap: usize,
+        cancel: Option<&AtomicBool>,
+        progress: &mut dyn FnMut(usize, usize),
+        out: &mut Vec<u8>,
+        timings: &mut FrameTimings,
+    ) -> Result<bool> {
+        let tiles: Vec<Tile> = plan_tiles(width, height, tile_size, overlap);
         if tiles.is_empty() {
             return Err(anyhow!(
                 "No tiles planned for {width}x{height} image (tile size {tile_size})"
@@ -369,97 +497,144 @@ impl Engine {
         }
         let out_w = width * MODEL_SCALE;
         let out_h = height * MODEL_SCALE;
-        let mut out = vec![0u8; out_w * out_h * 3];
+        out.resize(out_w * out_h * 3, 0);
+        let in_floats = tile_size * tile_size * 3;
+        if self.nchw.len() < in_floats {
+            self.nchw.resize(in_floats, 0.0);
+        }
 
         let total = tiles.len();
         progress(0, total);
         for (index, tile) in tiles.iter().enumerate() {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return Ok(None);
+                return Ok(false);
             }
-            // Crop this tile from the source RGB buffer.
-            let row_bytes = tile.width * 3;
-            let mut tile_rgb = vec![0u8; row_bytes * tile.height];
-            for row in 0..tile.height {
-                let src_start = ((tile.y + row) * width + tile.x) * 3;
-                let dst_start = row * row_bytes;
-                tile_rgb[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&rgb[src_start..src_start + row_bytes]);
+            let pack_started = Instant::now();
+            pack_nchw_tile_into(rgb, width, tile, tile_size, &mut self.nchw[..in_floats]);
+            timings.pack_ms += millis_since(pack_started);
+
+            let valid_w = tile.width.min(tile_size) * MODEL_SCALE;
+            let valid_h = tile.height.min(tile_size) * MODEL_SCALE;
+            let valid_bytes = valid_w * valid_h * 3;
+            if self.tile_rgb.len() < valid_bytes {
+                self.tile_rgb.resize(valid_bytes, 0);
             }
+            let mut unpack_ms = 0.0;
+            let infer_ms = run_session_tensor(
+                &mut self.session,
+                &self.input_name,
+                &self.output_name,
+                &self.nchw[..in_floats],
+                tile_size,
+                tile_size,
+                |data, src_w, src_h| {
+                    let unpack_started = Instant::now();
+                    unpack_nchw_region_into(
+                        data,
+                        src_w,
+                        src_h,
+                        &mut self.tile_rgb[..valid_bytes],
+                        valid_w,
+                        valid_h,
+                    );
+                    unpack_ms = millis_since(unpack_started);
+                },
+            )?;
+            timings.infer_ms += infer_ms;
+            timings.unpack_ms += unpack_ms;
 
-            let nchw = pack_nchw_rgb(&tile_rgb, tile.width, tile.height);
-            let tile_out = self.run_tile(nchw, tile.width, tile.height)?;
-
-            let tile_out_w = tile.width * MODEL_SCALE;
-            let tile_out_h = tile.height * MODEL_SCALE;
             stitch_tile_rgb(
-                &mut out,
+                out,
                 out_w,
                 out_h,
                 tile,
-                &tile_out,
-                tile_out_w,
-                tile_out_h,
+                &self.tile_rgb[..valid_bytes],
+                valid_w,
+                valid_h,
                 MODEL_SCALE,
             )
             .map_err(|e| anyhow!("Tile stitching failed: {e}"))?;
 
             progress(index + 1, total);
         }
-        Ok(Some(out))
+        Ok(true)
+    }
+}
+
+fn millis_since(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Run one `[1, 3, height, width]` tensor through the session using borrowed
+/// input data (no copy), then hand the checked output tensor to `on_output`.
+/// Returns the milliseconds spent in inference plus output extraction (which
+/// includes the DirectML device-to-CPU copy).
+fn run_session_tensor(
+    session: &mut Session,
+    input_name: &str,
+    output_name: &str,
+    nchw: &[f32],
+    width: usize,
+    height: usize,
+    mut on_output: impl FnMut(&[f32], usize, usize),
+) -> Result<f64> {
+    let infer_started = Instant::now();
+    let tensor = TensorRef::from_array_view(([1usize, 3, height, width], nchw))
+        .map_err(|e| anyhow!("Failed to create input tensor: {e}"))?;
+
+    let outputs = session
+        .run(ort::inputs![input_name => tensor])
+        .map_err(|e| anyhow!("ONNX Runtime inference failed: {e}"))?;
+
+    let output = outputs
+        .get(output_name)
+        .ok_or_else(|| anyhow!("Model output '{output_name}' not found"))?;
+
+    let (shape, data) = output
+        .try_extract_tensor::<f32>()
+        .map_err(|e| anyhow!("Failed to read model output tensor as float32: {e}"))?;
+    let infer_ms = millis_since(infer_started);
+
+    let dims: &[i64] = &**shape;
+    let expected = [
+        1,
+        3,
+        (height * MODEL_SCALE) as i64,
+        (width * MODEL_SCALE) as i64,
+    ];
+    if dims != expected {
+        return Err(anyhow!(
+            "Unexpected model output shape {dims:?}; expected {expected:?} (is this a 4x RGB model?)"
+        ));
     }
 
-    /// Run one tile through the model. `nchw` is a `[1, 3, height, width]`
-    /// float tensor in `0.0..=1.0`. Returns the clamped RGB `u8` output at
-    /// 4x size.
-    fn run_tile(&mut self, nchw: Vec<f32>, width: usize, height: usize) -> Result<Vec<u8>> {
-        let tensor = Tensor::from_array(([1usize, 3, height, width], nchw))
-            .map_err(|e| anyhow!("Failed to create input tensor: {e}"))?;
-
-        let outputs = self
-            .session
-            .run(ort::inputs![self.input_name.as_str() => tensor])
-            .map_err(|e| anyhow!("ONNX Runtime inference failed: {e}"))?;
-
-        let output = outputs
-            .get(self.output_name.as_str())
-            .ok_or_else(|| anyhow!("Model output '{}' not found", self.output_name))?;
-
-        let (shape, data) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("Failed to read model output tensor as float32: {e}"))?;
-
-        let dims: &[i64] = &**shape;
-        let expected = [
-            1,
-            3,
-            (height * MODEL_SCALE) as i64,
-            (width * MODEL_SCALE) as i64,
-        ];
-        if dims != expected {
-            return Err(anyhow!(
-                "Unexpected model output shape {dims:?}; expected {expected:?} (is this a 4x RGB model?)"
-            ));
-        }
-
-        let out_w = width * MODEL_SCALE;
-        let out_h = height * MODEL_SCALE;
-        if data.len() != out_w * out_h * 3 {
-            return Err(anyhow!(
-                "Model returned {} floats, expected {} for {out_w}x{out_h} RGB",
-                data.len(),
-                out_w * out_h * 3
-            ));
-        }
-
-        Ok(unpack_nchw_rgb_clamped(data, out_w, out_h))
+    let out_w = width * MODEL_SCALE;
+    let out_h = height * MODEL_SCALE;
+    if data.len() != out_w * out_h * 3 {
+        return Err(anyhow!(
+            "Model returned {} floats, expected {} for {out_w}x{out_h} RGB",
+            data.len(),
+            out_w * out_h * 3
+        ));
     }
+
+    on_output(data, out_w, out_h);
+    Ok(infer_ms)
 }
 
 fn build_session(model_path: &Path, directml_device_id: Option<i32>) -> Result<Session> {
     let env = shared_environment()?;
+    // Maximum graph optimization for DirectML, sequential execution mode
+    // (DirectML does not support concurrent Run() on one session), and no
+    // memory pattern cache (input shapes can change between images).
     let builder = Session::builder(&env)
-        .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?;
+        .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::All)
+        .map_err(|e| anyhow!("Failed to set graph optimization level: {e}"))?
+        .with_memory_pattern(false)
+        .map_err(|e| anyhow!("Failed to disable memory pattern optimization: {e}"))?
+        .with_parallel_execution(false)
+        .map_err(|e| anyhow!("Failed to set sequential execution mode: {e}"))?;
 
     let mut builder = match directml_device_id {
         Some(device_id) => builder
@@ -614,7 +789,7 @@ pub fn compose_rgba(rgb: &[u8], alpha: &[u8]) -> Vec<u8> {
 }
 
 /// Resize an interleaved RGB buffer with the given filter.
-fn resize_rgb(
+pub(crate) fn resize_rgb(
     rgb: &[u8],
     width: usize,
     height: usize,
@@ -629,35 +804,133 @@ fn resize_rgb(
     image::imageops::resize(&img, out_width as u32, out_height as u32, filter).into_raw()
 }
 
+/// Precomputed `u8 -> f32` table in `0.0..=1.0` (`i as f32 / 255.0`), so the
+/// pack loops never divide per channel.
+fn unit_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = i as f32 / 255.0;
+        }
+        table
+    })
+}
+
 /// Pack interleaved RGB `u8` into NCHW float32 in `0.0..=1.0`.
+#[cfg(test)]
 pub fn pack_nchw_rgb(rgb: &[u8], width: usize, height: usize) -> Vec<f32> {
     let pixels = width * height;
     let mut out = vec![0.0f32; pixels * 3];
-    for i in 0..pixels {
-        out[i] = rgb[i * 3] as f32 / 255.0;
-        out[pixels + i] = rgb[i * 3 + 1] as f32 / 255.0;
-        out[2 * pixels + i] = rgb[i * 3 + 2] as f32 / 255.0;
-    }
+    pack_nchw_rgb_into(rgb, width, height, &mut out);
     out
+}
+
+/// Pack interleaved RGB `u8` into a preallocated NCHW float32 buffer
+/// (`width * height * 3` floats). Row- and plane-oriented so the compiler can
+/// vectorize the loop, with a LUT instead of a per-channel division.
+pub fn pack_nchw_rgb_into(rgb: &[u8], width: usize, height: usize, out: &mut [f32]) {
+    let lut = unit_lut();
+    let pixels = width * height;
+    let (r_plane, rest) = out.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    for y in 0..height {
+        let src_row = &rgb[y * width * 3..(y + 1) * width * 3];
+        let row_off = y * width;
+        let r_row = &mut r_plane[row_off..row_off + width];
+        let g_row = &mut g_plane[row_off..row_off + width];
+        let b_row = &mut b_plane[row_off..row_off + width];
+        for (x, px) in src_row.chunks_exact(3).enumerate() {
+            r_row[x] = lut[px[0] as usize];
+            g_row[x] = lut[px[1] as usize];
+            b_row[x] = lut[px[2] as usize];
+        }
+    }
+}
+
+/// Pack one source tile into a padded `tile_size x tile_size` NCHW buffer.
+/// Pixels beyond `tile.width` / `tile.height` replicate the last valid row
+/// and column, so every tile has the exact same static tensor shape.
+fn pack_nchw_tile_into(
+    rgb: &[u8],
+    img_w: usize,
+    tile: &Tile,
+    tile_size: usize,
+    out: &mut [f32],
+) {
+    let lut = unit_lut();
+    let pixels = tile_size * tile_size;
+    let (r_plane, rest) = out.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    let tw = tile.width.min(tile_size).max(1);
+    let th = tile.height.min(tile_size).max(1);
+    for ty in 0..tile_size {
+        let sy = ty.min(th - 1);
+        let src_start = ((tile.y + sy) * img_w + tile.x) * 3;
+        let src_row = &rgb[src_start..src_start + tw * 3];
+        let dst_off = ty * tile_size;
+        for (tx, px) in src_row.chunks_exact(3).enumerate() {
+            let idx = dst_off + tx;
+            r_plane[idx] = lut[px[0] as usize];
+            g_plane[idx] = lut[px[1] as usize];
+            b_plane[idx] = lut[px[2] as usize];
+        }
+        if tw < tile_size {
+            let last = dst_off + tw - 1;
+            let (rv, gv, bv) = (r_plane[last], g_plane[last], b_plane[last]);
+            for tx in tw..tile_size {
+                let idx = dst_off + tx;
+                r_plane[idx] = rv;
+                g_plane[idx] = gv;
+                b_plane[idx] = bv;
+            }
+        }
+    }
 }
 
 /// Unpack NCHW float32 to interleaved RGB `u8`, clamping to `0.0..=1.0`.
 /// Non-finite values (NaN, infinities) become `0` / clamped bounds safely.
+#[cfg(test)]
 pub fn unpack_nchw_rgb_clamped(data: &[f32], width: usize, height: usize) -> Vec<u8> {
     let pixels = width * height;
     let mut out = vec![0u8; pixels * 3];
-    for i in 0..pixels {
-        out[i * 3] = unit_to_u8(data[i]);
-        out[i * 3 + 1] = unit_to_u8(data[pixels + i]);
-        out[i * 3 + 2] = unit_to_u8(data[2 * pixels + i]);
-    }
+    unpack_nchw_region_into(data, width, height, &mut out, width, height);
     out
 }
 
-fn unit_to_u8(value: f32) -> u8 {
-    if value.is_nan() {
-        return 0;
+/// Unpack the top-left `dst_w x dst_h` region of an NCHW float32 image whose
+/// planes are `src_w x src_h` floats into packed interleaved RGB `u8`.
+/// Clamping is branchless: `clamp` + `round`, and Rust's saturating float to
+/// `u8` cast maps negative values and NaN to `0` and values over 255 to 255.
+fn unpack_nchw_region_into(
+    data: &[f32],
+    src_w: usize,
+    src_h: usize,
+    out: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    let src_plane = src_w * src_h;
+    let (r_plane, rest) = data.split_at(src_plane);
+    let (g_plane, b_plane) = rest.split_at(src_plane);
+    for y in 0..dst_h {
+        let src_off = y * src_w;
+        let r_row = &r_plane[src_off..src_off + dst_w];
+        let g_row = &g_plane[src_off..src_off + dst_w];
+        let b_row = &b_plane[src_off..src_off + dst_w];
+        let dst_off = y * dst_w * 3;
+        let out_row = &mut out[dst_off..dst_off + dst_w * 3];
+        for x in 0..dst_w {
+            let px = &mut out_row[x * 3..x * 3 + 3];
+            px[0] = unit_to_u8(r_row[x]);
+            px[1] = unit_to_u8(g_row[x]);
+            px[2] = unit_to_u8(b_row[x]);
+        }
     }
+}
+
+#[inline(always)]
+fn unit_to_u8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -860,5 +1133,41 @@ mod tests {
             assert_eq!(&rgba[i * 4..i * 4 + 3], &[1, 2, 3]);
             assert_eq!(rgba[i * 4 + 3], resized[i]);
         }
+    }
+
+    #[test]
+    fn padded_tile_pack_replicates_last_row_and_column() {
+        // 2x1 source: pixels (10,20,30) and (40,50,60), packed into 4x4.
+        let rgb = [10u8, 20, 30, 40, 50, 60];
+        let tiles = plan_tiles(2, 1, 4, 0);
+        assert_eq!(tiles.len(), 1);
+        let lut = unit_lut();
+        let mut nchw = vec![0f32; 4 * 4 * 3];
+        pack_nchw_tile_into(&rgb, 2, &tiles[0], 4, &mut nchw);
+        for y in 0..4 {
+            assert_eq!(nchw[y * 4], lut[10]);
+            assert_eq!(nchw[y * 4 + 1], lut[40]);
+            assert_eq!(nchw[y * 4 + 2], lut[40]);
+            assert_eq!(nchw[y * 4 + 3], lut[40]);
+            assert_eq!(nchw[16 + y * 4], lut[20]);
+            assert_eq!(nchw[16 + y * 4 + 3], lut[50]);
+            assert_eq!(nchw[32 + y * 4], lut[30]);
+            assert_eq!(nchw[32 + y * 4 + 3], lut[60]);
+        }
+    }
+
+    #[test]
+    fn unpack_region_crops_the_valid_area_of_a_padded_tensor() {
+        // 8x8 padded tensor: R plane is x/8, G is 1, B is 0.
+        let mut data = vec![0f32; 3 * 8 * 8];
+        for y in 0..8 {
+            for x in 0..8 {
+                data[y * 8 + x] = x as f32 / 8.0;
+                data[64 + y * 8 + x] = 1.0;
+            }
+        }
+        let mut out = vec![0u8; 2 * 1 * 3];
+        unpack_nchw_region_into(&data, 8, 8, &mut out, 2, 1);
+        assert_eq!(out, vec![0, 255, 0, (1.0f32 / 8.0 * 255.0).round() as u8, 255, 0]);
     }
 }
