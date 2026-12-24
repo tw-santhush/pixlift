@@ -1,9 +1,9 @@
 [package]
 name = "pixlift"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
-description = "Fast native Windows image and video upscaler using tiny Real-ESRGAN ONNX models via ONNX Runtime + DirectML"
+repository = "https://github.com/tw-santhush/pixlift"
 
 [dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["directml", "download-binaries", "copy-dylibs"] }

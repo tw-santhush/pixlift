@@ -1,4 +1,5 @@
 mod gpu;
+mod settings;
 mod tiling;
 mod ui;
 mod upscaler;

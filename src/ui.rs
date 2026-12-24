@@ -56,7 +56,6 @@ const MAX_ZOOM: f32 = 16.0;
 const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "tiff"];
 const CRF_MIN: u32 = 14;
 const CRF_MAX: u32 = 28;
-const CRF_DEFAULT: u32 = 18;
 /// Tile Size dropdown options. `0` means Whole Frame (one DirectML call per
 /// frame, no tiling).
 const TILE_OPTIONS: [usize; 6] = [0, 128, 256, 512, 768, 1024];
@@ -668,6 +667,9 @@ pub struct PixLiftApp {
     error: Option<String>,
     saved: Option<SavedInfo>,
 
+    settings: crate::settings::Settings,
+    last_saved_settings: crate::settings::Settings,
+
     split: f32,
     zoom: f32,
     pan: Vec2,
@@ -685,7 +687,34 @@ impl PixLiftApp {
             gpu::recommended_gpu(&gpus).map(|gpu| gpu.dedicated_vram_mb),
         );
         let models = discover_models();
-        let model = pick_default_model(&models);
+        let loaded_settings = crate::settings::load();
+
+        // Validate saved model path: keep it only if it still exists.
+        let saved_model = loaded_settings
+            .last_model_path
+            .clone()
+            .filter(|path| path.is_file());
+        let model = saved_model.or_else(|| pick_default_model(&models));
+
+        // Validate saved GPU id against enumerated adapters.
+        let saved_device = match loaded_settings.gpu_choice {
+            crate::settings::GpuChoice::Auto => DeviceChoice::Auto,
+            crate::settings::GpuChoice::Cpu => DeviceChoice::Cpu,
+            crate::settings::GpuChoice::DeviceId(id) => {
+                if gpus.iter().any(|gpu| gpu.device_id == id) {
+                    DeviceChoice::DirectMl(id)
+                } else {
+                    DeviceChoice::Auto
+                }
+            }
+        };
+
+        let saved_tile = loaded_settings.tile_size;
+        let saved_tile = if TILE_OPTIONS.contains(&saved_tile) {
+            saved_tile
+        } else {
+            default_tile
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (msg_tx, msg_rx) = mpsc::channel::<WorkerMsg>();
@@ -705,7 +734,7 @@ impl PixLiftApp {
             worker,
             gpus,
             recommended_id,
-            device: DeviceChoice::Auto,
+            device: saved_device,
             models,
             model,
             input_path: None,
@@ -714,11 +743,11 @@ impl PixLiftApp {
             upscaled: None,
             upscaled_tex: None,
             upscaled_scale: 2,
-            scale: 2,
-            tile: default_tile,
+            scale: loaded_settings.scale,
+            tile: saved_tile,
             overlap: DEFAULT_OVERLAP,
-            blend_strength: 1.0,
-            grain: 0,
+            blend_strength: loaded_settings.blend_strength,
+            grain: loaded_settings.grain,
             preview_time: 0.0,
             last_upscale_strength: 1.0,
             last_upscale_grain: 0,
@@ -736,8 +765,13 @@ impl PixLiftApp {
             media_gen: 0,
             media_tx,
             media_rx,
-            video_encoder: VideoEncoder::Auto,
-            crf: CRF_DEFAULT,
+            video_encoder: match loaded_settings.encoder {
+                crate::settings::EncoderChoice::Auto => VideoEncoder::Auto,
+                crate::settings::EncoderChoice::H264Nvenc => VideoEncoder::Nvenc,
+                crate::settings::EncoderChoice::HevcNvenc => VideoEncoder::HevcNvenc,
+                crate::settings::EncoderChoice::X264 => VideoEncoder::X264,
+            },
+            crf: loaded_settings.crf,
             video_job_running: false,
             video_total: 0,
             video_frame: 0,
@@ -753,6 +787,8 @@ impl PixLiftApp {
             pan: Vec2::ZERO,
             view_mode: ViewMode::Fit,
             drag_mode: None,
+            settings: loaded_settings.clone(),
+            last_saved_settings: loaded_settings,
         }
     }
 
@@ -945,6 +981,30 @@ impl PixLiftApp {
                     break;
                 }
             }
+        }
+    }
+
+    fn collect_settings(&self) -> crate::settings::Settings {
+        let gpu_choice = match self.device {
+            DeviceChoice::Auto => crate::settings::GpuChoice::Auto,
+            DeviceChoice::Cpu => crate::settings::GpuChoice::Cpu,
+            DeviceChoice::DirectMl(id) => crate::settings::GpuChoice::DeviceId(id),
+        };
+        let encoder = match self.video_encoder {
+            VideoEncoder::Auto => crate::settings::EncoderChoice::Auto,
+            VideoEncoder::Nvenc => crate::settings::EncoderChoice::H264Nvenc,
+            VideoEncoder::HevcNvenc => crate::settings::EncoderChoice::HevcNvenc,
+            VideoEncoder::X264 => crate::settings::EncoderChoice::X264,
+        };
+        crate::settings::Settings {
+            last_model_path: self.model.clone(),
+            scale: self.scale,
+            tile_size: self.tile,
+            gpu_choice,
+            encoder,
+            crf: self.crf,
+            blend_strength: self.blend_strength,
+            grain: self.grain,
         }
     }
 
@@ -2150,6 +2210,8 @@ impl PixLiftApp {
 
 impl Drop for PixLiftApp {
     fn drop(&mut self) {
+        let current = self.collect_settings();
+        let _ = crate::settings::save(&current);
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(cmd_tx) = &self.cmd_tx {
             let _ = cmd_tx.send(WorkerCmd::Shutdown);
@@ -2186,6 +2248,15 @@ impl eframe::App for PixLiftApp {
         CentralPanel::default()
             .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(0)))
             .show(ui, |ui| self.canvas(ui));
+
+        // Persist settings when they change (cheap comparison; file write
+        // only on change).
+        let current = self.collect_settings();
+        if current != self.last_saved_settings {
+            let _ = crate::settings::save(&current);
+            self.last_saved_settings = current.clone();
+            self.settings = current;
+        }
 
         if self.running {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -2516,17 +2587,26 @@ fn device_choice_short_label(
 }
 
 /// `explorer.exe` argument that reveals `path` in its folder:
-/// `/select,<path>`.
+/// `/select,"<path>"`. The path is quoted so spaces survive Windows
+/// command-line parsing, and the whole token is passed with `raw_arg`
+/// (see [`show_in_explorer`]) to avoid re-quoting by `std::process`.
 pub fn explorer_select_arg(path: &Path) -> String {
-    format!("/select,{}", path.display())
+    format!("/select,\"{}\"", path.display())
 }
 
 /// Open Windows Explorer with `path` selected.
 fn show_in_explorer(path: &Path) -> std::io::Result<()> {
-    std::process::Command::new("explorer.exe")
-        .arg(explorer_select_arg(path))
-        .spawn()
-        .map(|_| ())
+    let mut command = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(explorer_select_arg(path));
+    }
+    #[cfg(not(windows))]
+    {
+        command.arg(explorer_select_arg(path));
+    }
+    command.spawn().map(|_| ())
 }
 
 fn device_choice_label(
@@ -2948,7 +3028,7 @@ mod tests {
     fn explorer_select_arg_uses_select_switch_with_full_path() {
         assert_eq!(
             explorer_select_arg(Path::new("C:/videos/out 4x.mp4")),
-            "/select,C:/videos/out 4x.mp4"
+            "/select,\"C:/videos/out 4x.mp4\""
         );
     }
 

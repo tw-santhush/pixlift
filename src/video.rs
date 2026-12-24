@@ -139,9 +139,25 @@ fn missing_tool_error(name: &str) -> anyhow::Error {
     anyhow!("FFmpeg tool `{name}` was not found. {hint}{download}")
 }
 
-/// Resolve `ffmpeg` and `ffprobe`. System `PATH` is checked first for both.
-/// If `ffprobe` is not on `PATH`, the folder of the resolved `ffmpeg` is
-/// checked next, then the sidecar location next to the executable.
+/// Pure helper: pick the `ffprobe` path with sibling-first priority.
+///
+/// The sibling of the resolved `ffmpeg` wins first (so `ffmpeg 8.1.2`
+/// pairs with its matching `ffprobe.exe` instead of an older `ffprobe.exe`
+/// that happens to sit earlier on `PATH`, for example inside
+/// `Python314\Scripts`). Only when no sibling `ffprobe` exists do we fall
+/// back to a `PATH` hit, and finally to the exe-adjacent sidecar path.
+pub fn select_ffprobe_candidate(
+    sibling: Option<PathBuf>,
+    on_path: Option<PathBuf>,
+    sidecar: Option<PathBuf>,
+) -> Option<PathBuf> {
+    sibling.or(on_path).or(sidecar)
+}
+
+/// Resolve `ffmpeg` and `ffprobe`. `ffmpeg` comes from `PATH` first, then
+/// the sidecar location next to the executable. `ffprobe` prefers the
+/// sibling next to the resolved `ffmpeg` (matching version), then `PATH`,
+/// then the sidecar location.
 pub fn resolve_tools() -> Result<FfmpegTools> {
     let ffmpeg = match find_on_path("ffmpeg") {
         Some(path) => path,
@@ -150,24 +166,18 @@ pub fn resolve_tools() -> Result<FfmpegTools> {
             .filter(|path| path.is_file())
             .ok_or_else(|| missing_tool_error("ffmpeg"))?,
     };
-    let ffprobe = match find_on_path("ffprobe") {
-        Some(path) => path,
-        None => {
-            let sibling = ffmpeg.parent().and_then(|dir| {
-                executable_names("ffprobe")
-                    .into_iter()
-                    .map(|name| dir.join(name))
-                    .find(|path| path.is_file())
-            });
-            match sibling {
-                Some(path) => path,
-                None => ffmpeg_sidecar::ffprobe::ffprobe_sidecar_path()
-                    .ok()
-                    .filter(|path| path.is_file())
-                    .ok_or_else(|| missing_tool_error("ffprobe"))?,
-            }
-        }
-    };
+    let sibling = ffmpeg.parent().and_then(|dir| {
+        executable_names("ffprobe")
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file())
+    });
+    let on_path = find_on_path("ffprobe");
+    let sidecar = ffmpeg_sidecar::ffprobe::ffprobe_sidecar_path()
+        .ok()
+        .filter(|path| path.is_file());
+    let ffprobe = select_ffprobe_candidate(sibling, on_path, sidecar)
+        .ok_or_else(|| missing_tool_error("ffprobe"))?;
     Ok(FfmpegTools { ffmpeg, ffprobe })
 }
 
@@ -1814,6 +1824,29 @@ pub fn bench_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffprobe_sibling_takes_priority_over_path_and_sidecar() {
+        let sibling = Some(std::path::PathBuf::from("C:/ffmpeg/bin/ffprobe.exe"));
+        let on_path = Some(std::path::PathBuf::from("C:/Python314/Scripts/ffprobe.exe"));
+        let sidecar = Some(std::path::PathBuf::from("C:/app/ffprobe.exe"));
+        assert_eq!(
+            select_ffprobe_candidate(sibling, on_path, sidecar),
+            Some(std::path::PathBuf::from("C:/ffmpeg/bin/ffprobe.exe"))
+        );
+    }
+
+    #[test]
+    fn ffprobe_falls_back_to_path_then_sidecar() {
+        let on_path = Some(std::path::PathBuf::from("C:/Python314/Scripts/ffprobe.exe"));
+        let sidecar = Some(std::path::PathBuf::from("C:/app/ffprobe.exe"));
+        assert_eq!(
+            select_ffprobe_candidate(None, on_path.clone(), sidecar.clone()),
+            on_path
+        );
+        assert_eq!(select_ffprobe_candidate(None, None, sidecar.clone()), sidecar);
+        assert_eq!(select_ffprobe_candidate(None, None, None), None);
+    }
 
     fn approx(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6

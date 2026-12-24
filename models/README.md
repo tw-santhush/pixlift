@@ -47,9 +47,11 @@ All models used by PixLift follow the same contract:
 
 ### 2D, anime, and fast video — `realesr-animevideov3`
 
-- Source: https://huggingface.co/Tomoali/realesr-animevideov3-onnx
+- Source: https://huggingface.co/skillsafe-ai/realesr-animevideov3
 - License: BSD-3-Clause (Real-ESRGAN weights)
-- ONNX details: dynamic axes, 4x scale.
+- ONNX details: opset 17, dynamic H/W, 4x scale.
+- Model contract: `input` float32 `[batch, 3, height, width]` -> `output`
+  float32 `[batch, 3, height_x4, width_x4]`.
 
 ## Usage
 
