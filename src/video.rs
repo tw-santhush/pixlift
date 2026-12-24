@@ -687,10 +687,23 @@ pub fn resolve_encoder(
 }
 
 /// Encoding settings for the video pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoEncodeSettings {
     pub encoder: ResolvedEncoder,
     pub crf: u32,
+    pub blend_strength: f32,
+    pub grain: u32,
+}
+
+impl Default for VideoEncodeSettings {
+    fn default() -> Self {
+        Self {
+            encoder: ResolvedEncoder::X264,
+            crf: 18,
+            blend_strength: 1.0,
+            grain: 0,
+        }
+    }
 }
 
 /// Audio output arguments. Stream copy is used when the codec fits the output
@@ -795,15 +808,50 @@ pub fn encoder_args(
         "pipe:0".to_string(),
         "-i".to_string(),
         input.to_string_lossy().into_owned(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-map".to_string(),
-        "1:a?".to_string(),
     ];
-    if let Some(filter) = scale_filter(pipe_width, pipe_height, out_width, out_height) {
-        args.push("-vf".to_string());
+    // Realism blending. When blend_strength < 0.999 we blend the AI frame
+    // (raw pipe, input 0) with the original input video (input 1) using
+    // FFmpeg's native blend filter. Both are converted to gbrp to avoid YUV
+    // color shifts. Otherwise we keep the fast single-input -vf path (with an
+    // optional film-grain noise filter).
+    let blend = settings.blend_strength.clamp(0.0, 1.0);
+    let use_blend = blend < 0.999;
+    if use_blend {
+        let s = format!("{blend:.3}");
+        let out_w = out_width;
+        let out_h = out_height;
+        let mut filter = format!(
+            "[0:v]setpts=PTS-STARTPTS,scale={out_w}:{out_h}:flags=lanczos,format=gbrp[ai];\
+             [1:v]setpts=PTS-STARTPTS,scale={out_w}:{out_h}:flags=lanczos,format=gbrp[orig];\
+             [orig][ai]blend=all_mode=normal:all_opacity={s}:shortest=1"
+        );
+        if settings.grain > 0 {
+            filter.push_str(&format!(",noise=alls={}:allf=t+u", settings.grain));
+        }
+        filter.push_str(",format=yuv420p[vout]");
+        args.push("-filter_complex".to_string());
         args.push(filter);
+        args.push("-map".to_string());
+        args.push("[vout]".to_string());
+    } else {
+        args.push("-map".to_string());
+        args.push("0:v:0".to_string());
+        // Fast single-input path: keep the existing -vf scale filter and
+        // optionally append film grain.
+        let mut vf_parts: Vec<String> = Vec::new();
+        if let Some(filter) = scale_filter(pipe_width, pipe_height, out_width, out_height) {
+            vf_parts.push(filter);
+        }
+        if settings.grain > 0 {
+            vf_parts.push(format!("noise=alls={}:allf=t+u", settings.grain));
+        }
+        if !vf_parts.is_empty() {
+            args.push("-vf".to_string());
+            args.push(vf_parts.join(","));
+        }
     }
+    args.push("-map".to_string());
+    args.push("1:a?".to_string());
     match settings.encoder {
         ResolvedEncoder::Nvenc => args.extend(
             [
@@ -909,10 +957,31 @@ pub fn rgb_to_rgba(rgb: &[u8], pixels: usize) -> Vec<u8> {
     out
 }
 
+/// Clamp a requested preview timestamp to `[0.0, duration - 0.1]`. Returns
+/// `0.0` when the duration is unknown or the clamped range is empty.
+pub fn clamp_preview_timestamp(duration_secs: Option<f64>, timestamp_secs: f64) -> f64 {
+    let Some(duration) = duration_secs.filter(|d| d.is_finite() && *d > 0.0) else {
+        return timestamp_secs.max(0.0);
+    };
+    let upper = (duration - 0.1).max(0.0);
+    timestamp_secs.clamp(0.0, upper)
+}
+
+/// Alias kept for callers/tests that use the shorter name.
+#[allow(dead_code)]
+pub fn clamp_timestamp(duration_secs: Option<f64>, timestamp_secs: f64) -> f64 {
+    clamp_preview_timestamp(duration_secs, timestamp_secs)
+}
+
 /// Extract one `rgb24` frame as an [`RgbaImage`] in memory (no temp file).
-/// Seeks to `min(duration * 0.1, 1.0)` seconds; if seeking returns no frame,
-/// retries at `0.0` seconds.
-pub fn extract_preview_frame(tools: &FfmpegTools, input: &Path, info: &VideoInfo) -> Result<RgbaImage> {
+/// `timestamp_secs` is clamped to `[0.0, duration - 0.1]`; if seeking yields
+/// no frame, retries at `0.0` seconds.
+pub fn extract_preview_frame(
+    tools: &FfmpegTools,
+    input: &Path,
+    info: &VideoInfo,
+    timestamp_secs: f64,
+) -> Result<RgbaImage> {
     if info.width == 0 || info.height == 0 {
         bail!("Video has zero width or height");
     }
@@ -920,11 +989,7 @@ pub fn extract_preview_frame(tools: &FfmpegTools, input: &Path, info: &VideoInfo
     let frame_bytes = pixels
         .checked_mul(3)
         .ok_or_else(|| anyhow!("Video frame is too large"))?;
-    let seek = info
-        .duration_secs
-        .map(|duration| (duration * 0.1).min(1.0))
-        .unwrap_or(0.0)
-        .max(0.0);
+    let seek = clamp_preview_timestamp(info.duration_secs, timestamp_secs);
     let mut attempts = vec![seek];
     if seek > 0.0 {
         attempts.push(0.0);
@@ -1954,7 +2019,12 @@ mod tests {
     }
 
     fn settings(encoder: ResolvedEncoder, crf: u32) -> VideoEncodeSettings {
-        VideoEncodeSettings { encoder, crf }
+        VideoEncodeSettings {
+            encoder,
+            crf,
+            blend_strength: 1.0,
+            grain: 0,
+        }
     }
 
     #[test]
@@ -2495,5 +2565,107 @@ mod tests {
         let rgba = rgb_to_rgba(&rgb, 2);
         assert_eq!(rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
         assert_eq!(rgb_to_rgba(&[], 0), Vec::<u8>::new());
+    }
+
+    fn realism_settings(encoder: ResolvedEncoder, blend: f32, grain: u32) -> VideoEncodeSettings {
+        VideoEncodeSettings {
+            encoder,
+            crf: 18,
+            blend_strength: blend,
+            grain,
+        }
+    }
+
+    #[test]
+    fn filter_builder_fast_path_100_no_grain_uses_vf_scale() {
+        let args = encoder_args(
+            Path::new("in.mp4"),
+            2880,
+            5120,
+            1440,
+            2560,
+            "30/1",
+            realism_settings(ResolvedEncoder::HevcNvenc, 1.0, 0),
+            OutputContainer::Mp4,
+            Some("aac"),
+            Path::new("out.mp4"),
+        );
+        assert!(contains_seq(&args, &["-vf", "scale=1440:2560:flags=lanczos"]));
+        assert!(!args.iter().any(|a| a == "-filter_complex"));
+        assert!(!args.iter().any(|a| a.contains("noise=")));
+        assert!(contains_seq(&args, &["-map", "0:v:0"]));
+    }
+
+    #[test]
+    fn filter_builder_fast_path_100_grain2_appends_noise() {
+        let args = encoder_args(
+            Path::new("in.mp4"),
+            1440,
+            2560,
+            1440,
+            2560,
+            "30/1",
+            realism_settings(ResolvedEncoder::Nvenc, 1.0, 2),
+            OutputContainer::Mp4,
+            None,
+            Path::new("out.mp4"),
+        );
+        assert!(contains_seq(&args, &["-vf", "noise=alls=2:allf=t+u"]));
+        assert!(!args.iter().any(|a| a == "-filter_complex"));
+    }
+
+    #[test]
+    fn filter_builder_blend_65_grain2_uses_filter_complex() {
+        let args = encoder_args(
+            Path::new("in.mp4"),
+            2880,
+            5120,
+            1440,
+            2560,
+            "30/1",
+            realism_settings(ResolvedEncoder::HevcNvenc, 0.65, 2),
+            OutputContainer::Mp4,
+            Some("aac"),
+            Path::new("out.mp4"),
+        );
+        // find the filter_complex argument value
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        let filter = &args[fc_idx + 1];
+        assert!(filter.contains("format=gbrp"));
+        assert!(filter.contains("all_opacity=0.650"));
+        assert!(filter.contains("shortest=1"));
+        assert!(filter.contains("noise=alls=2:allf=t+u"));
+        assert!(filter.contains("format=yuv420p[vout]"));
+        assert!(contains_seq(&args, &["-map", "[vout]"]));
+        assert!(contains_seq(&args, &["-map", "1:a?"]));
+    }
+
+    #[test]
+    fn filter_builder_blend_65_grain0_no_noise() {
+        let args = encoder_args(
+            Path::new("in.mp4"),
+            1440,
+            2560,
+            1440,
+            2560,
+            "30/1",
+            realism_settings(ResolvedEncoder::Nvenc, 0.65, 0),
+            OutputContainer::Mp4,
+            None,
+            Path::new("out.mp4"),
+        );
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        let filter = &args[fc_idx + 1];
+        assert!(filter.contains("all_opacity=0.650"));
+        assert!(!filter.contains("noise="));
+    }
+
+    #[test]
+    fn clamp_preview_timestamp_clamps_to_duration_minus_epsilon() {
+        assert_eq!(clamp_preview_timestamp(Some(10.0), 5.0), 5.0);
+        assert_eq!(clamp_preview_timestamp(Some(10.0), 9.99), 9.9);
+        assert_eq!(clamp_preview_timestamp(Some(10.0), -1.0), 0.0);
+        assert_eq!(clamp_preview_timestamp(Some(10.0), 100.0), 9.9);
+        assert_eq!(clamp_preview_timestamp(None, 5.0), 5.0);
     }
 }

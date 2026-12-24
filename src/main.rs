@@ -22,9 +22,11 @@ USAGE:
   pixlift check-ffmpeg
   pixlift upscale --input <path> --output <path> --model <onnx_path>
                   [--scale 2|4] [--tile 0|256] [--overlap 16] [--gpu <id|auto|cpu>]
+                  [--strength 0..100] [--grain 0..12]
   pixlift upscale-video --input <path> --output <path> --model <onnx_path>
                   [--scale 2|4] [--tile 0|256] [--overlap 16] [--gpu <id|auto|cpu>]
                   [--encoder auto|nvenc|hevc|x264] [--crf 18]
+                  [--strength 0..100] [--grain 0..12]
   pixlift bench-video --input <path> --model <onnx_path>
                   [--frames 10] [--scale 2|4] [--tile 0|256|512] [--overlap 16]
                   [--gpu <id|auto|cpu>]
@@ -93,6 +95,8 @@ struct UpscaleArgs {
     tile: usize,
     overlap: usize,
     gpu: Device,
+    strength: u32,
+    grain: u32,
 }
 
 struct VideoArgs {
@@ -105,6 +109,8 @@ struct VideoArgs {
     gpu: Device,
     encoder: VideoEncoder,
     crf: u32,
+    strength: u32,
+    grain: u32,
 }
 
 struct BenchArgs {
@@ -206,6 +212,8 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
     let mut tile: usize = 256;
     let mut overlap: usize = 16;
     let mut gpu: Device = Device::Auto;
+    let mut strength: u32 = 100;
+    let mut grain: u32 = 0;
 
     let mut i = 0;
     while i < args.len() {
@@ -221,7 +229,15 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
         };
         let takes_value = matches!(
             flag,
-            "--input" | "--output" | "--model" | "--scale" | "--tile" | "--overlap" | "--gpu"
+            "--input"
+                | "--output"
+                | "--model"
+                | "--scale"
+                | "--tile"
+                | "--overlap"
+                | "--gpu"
+                | "--strength"
+                | "--grain"
         );
         if !takes_value {
             return Err(format!("Unknown argument: {arg}"));
@@ -274,6 +290,22 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
                     },
                 };
             }
+            "--strength" => {
+                strength = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --strength value: {value} (expected 0..100)"))?;
+                if strength > 100 {
+                    return Err(format!("Invalid --strength value: {value} (expected 0..100)"));
+                }
+            }
+            "--grain" => {
+                grain = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --grain value: {value} (expected 0..12)"))?;
+                if grain > 12 {
+                    return Err(format!("Invalid --grain value: {value} (expected 0..12)"));
+                }
+            }
             _ => unreachable!("flag list and match arms are kept in sync"),
         }
         i += 1;
@@ -297,6 +329,8 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
         tile,
         overlap,
         gpu,
+        strength,
+        grain,
     })
 }
 
@@ -310,6 +344,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
     let mut gpu: Device = Device::Auto;
     let mut encoder: VideoEncoder = VideoEncoder::Auto;
     let mut crf: u32 = 18;
+    let mut strength: u32 = 100;
+    let mut grain: u32 = 0;
 
     let mut i = 0;
     while i < args.len() {
@@ -334,6 +370,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
                 | "--gpu"
                 | "--encoder"
                 | "--crf"
+                | "--strength"
+                | "--grain"
         );
         if !takes_value {
             return Err(format!("Unknown argument: {arg}"));
@@ -407,6 +445,22 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
                     return Err(format!("Invalid --crf value: {value} (expected 0..51)"));
                 }
             }
+            "--strength" => {
+                strength = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --strength value: {value} (expected 0..100)"))?;
+                if strength > 100 {
+                    return Err(format!("Invalid --strength value: {value} (expected 0..100)"));
+                }
+            }
+            "--grain" => {
+                grain = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --grain value: {value} (expected 0..12)"))?;
+                if grain > 12 {
+                    return Err(format!("Invalid --grain value: {value} (expected 0..12)"));
+                }
+            }
             _ => unreachable!("flag list and match arms are kept in sync"),
         }
         i += 1;
@@ -432,6 +486,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
         gpu,
         encoder,
         crf,
+        strength,
+        grain,
     })
 }
 
@@ -697,7 +753,15 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
         let mut progress = |done: usize, total: usize| {
             eprint!("\rProcessing tile {done}/{total}");
         };
-        engine.upscale(&input, args.scale, args.tile, args.overlap, &mut progress)
+        engine.upscale(
+            &input,
+            args.scale,
+            args.tile,
+            args.overlap,
+            &mut progress,
+            args.strength as f32 / 100.0,
+            args.grain,
+        )
     };
     eprintln!();
     let output = result?;
@@ -815,6 +879,8 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
         video::VideoEncodeSettings {
             encoder: resolved,
             crf: args.crf,
+            blend_strength: args.strength as f32 / 100.0,
+            grain: args.grain,
         },
         &cancel,
         &mut on_progress,

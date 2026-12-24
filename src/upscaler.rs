@@ -70,6 +70,70 @@ impl FrameTimings {
     }
 }
 
+/// Realism controls for the RGB output. `blend_strength` mixes the AI
+/// result back with the (resized) original image; `grain` adds subtle
+/// deterministic monochrome film grain. Defaults keep the pure AI look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub struct RealismSettings {
+    pub blend_strength: f32,
+    pub grain: u32,
+}
+
+impl Default for RealismSettings {
+    fn default() -> Self {
+        Self {
+            blend_strength: 1.0,
+            grain: 0,
+        }
+    }
+}
+
+/// Blend `ai_rgb` toward the original image in place.
+///
+/// `strength` is clamped to `0.0..=1.0`. When `strength >= 0.999` the call
+/// returns immediately (zero overhead). Otherwise each byte becomes
+/// `(ai * strength + orig * (1.0 - strength)).round()` clamped to 0..=255.
+pub fn blend_rgb(ai_rgb: &mut [u8], orig_rgb: &[u8], strength: f32) {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength >= 0.999 {
+        return;
+    }
+    let inv = 1.0 - strength;
+    let n = ai_rgb.len().min(orig_rgb.len());
+    for i in 0..n {
+        let ai = ai_rgb[i] as f32;
+        let orig = orig_rgb[i] as f32;
+        ai_rgb[i] = (ai * strength + orig * inv).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Apply subtle deterministic monochrome film grain in place. `grain` is
+/// clamped to `0..=12`; `0` is a no-op.
+pub fn apply_grain_rgb(rgb: &mut [u8], width: usize, height: usize, grain: u32) {
+    let grain = grain.min(12) as i32;
+    if grain <= 0 || width == 0 || height == 0 {
+        return;
+    }
+    let span = (grain * 2 + 1) as u32;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) * 3;
+            if idx + 2 >= rgb.len() {
+                break;
+            }
+            let h = (x as u32)
+                .wrapping_mul(374761393)
+                .wrapping_add((y as u32).wrapping_mul(668265263));
+            let noise = (h % span) as i32 - grain;
+            for c in 0..3usize {
+                let value = rgb[idx + c] as i32 + noise;
+                rgb[idx + c] = value.clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
 /// Device selection for inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
@@ -206,11 +270,22 @@ impl Engine {
         tile_size: usize,
         overlap: usize,
         progress: &mut dyn FnMut(usize, usize),
+        blend_strength: f32,
+        grain: u32,
     ) -> Result<DynamicImage> {
         // A flag that is never set keeps the original, non-cancellable behavior.
         let never_cancel = AtomicBool::new(false);
-        self.upscale_dynamic(image, scale, tile_size, overlap, &never_cancel, progress)?
-            .ok_or_else(|| anyhow!("Upscaling was cancelled"))
+        self.upscale_dynamic(
+            image,
+            scale,
+            tile_size,
+            overlap,
+            &never_cancel,
+            progress,
+            blend_strength,
+            grain,
+        )?
+        .ok_or_else(|| anyhow!("Upscaling was cancelled"))
     }
 
     /// Upscale `image` and return RGBA pixels in memory for the GUI.
@@ -226,8 +301,19 @@ impl Engine {
         overlap: usize,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
+        blend_strength: f32,
+        grain: u32,
     ) -> Result<UpscaleOutcome> {
-        match self.upscale_dynamic(image, scale, tile_size, overlap, cancel, progress)? {
+        match self.upscale_dynamic(
+            image,
+            scale,
+            tile_size,
+            overlap,
+            cancel,
+            progress,
+            blend_strength,
+            grain,
+        )? {
             Some(image) => Ok(UpscaleOutcome::Completed(image.to_rgba8())),
             None => Ok(UpscaleOutcome::Cancelled),
         }
@@ -296,6 +382,8 @@ impl Engine {
         overlap: usize,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, usize),
+        blend_strength: f32,
+        grain: u32,
     ) -> Result<Option<DynamicImage>> {
         if scale != 2 && scale != 4 {
             return Err(anyhow!("Scale must be 2 or 4 (got {scale})"));
@@ -335,7 +423,7 @@ impl Engine {
 
         let out_w = width * scale;
         let out_h = height * scale;
-        let final_rgb = if scale == 2 {
+        let mut final_rgb = if scale == 2 {
             resize_rgb(
                 &rgb4,
                 width * MODEL_SCALE,
@@ -347,6 +435,18 @@ impl Engine {
         } else {
             rgb4
         };
+
+        // Realism: blend the AI result back toward the original image and add
+        // subtle film grain. The original is resized to output size only when
+        // blending is actually used (strength < 0.999).
+        if blend_strength < 0.999 {
+            let original = image.resize_exact(out_w as u32, out_h as u32, FilterType::Lanczos3);
+            let original_rgb = original.to_rgb8();
+            blend_rgb(&mut final_rgb, original_rgb.as_raw(), blend_strength);
+        }
+        if grain > 0 {
+            apply_grain_rgb(&mut final_rgb, out_w, out_h, grain);
+        }
 
         if let Some(alpha) = prepared.alpha {
             let alpha_out = resize_alpha(&alpha, width, height, out_w, out_h);
@@ -1005,6 +1105,45 @@ fn write_png_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_rgb_strength_zero_returns_exact_original() {
+        let mut ai = vec![10u8, 20, 30, 40, 50, 60];
+        let orig = vec![100u8, 110, 120, 130, 140, 150];
+        blend_rgb(&mut ai, &orig, 0.0);
+        assert_eq!(ai, orig);
+    }
+
+    #[test]
+    fn blend_rgb_strength_one_returns_exact_ai() {
+        let original_ai = vec![10u8, 20, 30, 40, 50, 60];
+        let mut ai = original_ai.clone();
+        let orig = vec![100u8, 110, 120, 130, 140, 150];
+        blend_rgb(&mut ai, &orig, 1.0);
+        assert_eq!(ai, original_ai);
+    }
+
+    #[test]
+    fn blend_rgb_strength_half_is_midpoint() {
+        let mut ai = vec![0u8, 255, 100];
+        let orig = vec![255u8, 0, 200];
+        blend_rgb(&mut ai, &orig, 0.5);
+        assert_eq!(ai, vec![128u8, 128, 150]);
+    }
+
+    #[test]
+    fn blend_rgb_clamps_out_of_range_strength() {
+        let mut ai = vec![10u8, 20, 30];
+        let orig = vec![200u8, 210, 220];
+        blend_rgb(&mut ai, &orig, -0.5);
+        // clamped to 0.0 -> exact original
+        assert_eq!(ai, orig);
+
+        let mut ai = vec![10u8, 20, 30];
+        blend_rgb(&mut ai, &orig, 2.0);
+        // clamped to 1.0 -> exact ai
+        assert_eq!(ai, vec![10u8, 20, 30]);
+    }
 
     #[test]
     fn nchw_pack_layout_is_planar_rgb() {

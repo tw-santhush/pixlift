@@ -33,6 +33,18 @@ All models used by PixLift follow the same contract:
 - Use `models/realesr-general-x4v3.onnx` (FP32) when you want the reference
   weights or run on CPU.
 
+### Gentler realistic model — `realesr-general-x4v3-dn50`
+
+- Source: https://huggingface.co/Danielmm78/realesrgan-general-x4v3 (duplicated from https://huggingface.co/techycoder/realesrgan-general-x4v3)
+- License: BSD-3-Clause (Real-ESRGAN weights)
+- ONNX details: dynamic axes, opset 17, 4x scale, 4.86 MB.
+- A 50/50 blend of the official `realesr-general-x4v3.pth` and
+  `realesr-general-wdn-x4v3.pth`, so it produces a softer, less waxy result
+  on realistic footage. Same `input`/`output` float32 `[1, 3, h, w]` ->
+  `[1, 3, 4h, 4w]` contract.
+- SHA256: `152a44621a7906878d0a580c0347e8bcce78bafeb949af99383fba13e81f253a`
+- Save as `models/realesr-general-x4v3-dn50.onnx` (gitignored).
+
 ### 2D, anime, and fast video — `realesr-animevideov3`
 
 - Source: https://huggingface.co/Tomoali/realesr-animevideov3-onnx

@@ -261,6 +261,8 @@ struct UpscaleRequest {
     scale: u32,
     tile: usize,
     overlap: usize,
+    blend_strength: f32,
+    grain: u32,
     cancel: Arc<AtomicBool>,
     ctx: Context,
 }
@@ -276,6 +278,8 @@ struct VideoRequest {
     overlap: usize,
     encoder: VideoEncoder,
     crf: u32,
+    blend_strength: f32,
+    grain: u32,
     cancel: Arc<AtomicBool>,
     ctx: Context,
 }
@@ -418,6 +422,8 @@ fn spawn_worker(
                         request.overlap,
                         &request.cancel,
                         &mut progress,
+                        request.blend_strength,
+                        request.grain,
                     );
                     let device_label = engine.device_label().to_string();
 
@@ -510,6 +516,8 @@ fn spawn_worker(
                             video::VideoEncodeSettings {
                                 encoder: resolved,
                                 crf: request.crf,
+                                blend_strength: request.blend_strength,
+                                grain: request.grain,
                             },
                             &request.cancel,
                             &mut on_progress,
@@ -578,6 +586,10 @@ enum MediaMsg {
         nvenc_ok: bool,
         hevc_nvenc_ok: bool,
     },
+    Preview {
+        generation: u64,
+        preview: RgbaImage,
+    },
     Failed {
         generation: u64,
         error: String,
@@ -619,6 +631,11 @@ pub struct PixLiftApp {
     scale: u32,
     tile: usize,
     overlap: usize,
+    blend_strength: f32,
+    grain: u32,
+    preview_time: f64,
+    last_upscale_strength: f32,
+    last_upscale_grain: u32,
 
     running: bool,
     cancelling: bool,
@@ -700,6 +717,11 @@ impl PixLiftApp {
             scale: 2,
             tile: default_tile,
             overlap: DEFAULT_OVERLAP,
+            blend_strength: 1.0,
+            grain: 0,
+            preview_time: 0.0,
+            last_upscale_strength: 1.0,
+            last_upscale_grain: 0,
             running: false,
             cancelling: false,
             phase: Phase::Idle,
@@ -751,7 +773,12 @@ impl PixLiftApp {
                         continue;
                     }
                     self.video_loading = None;
-                    self.video = Some(info);
+                    self.video = Some(info.clone());
+                    self.preview_time = info
+                        .duration_secs
+                        .map(|d| (d * 0.1).min(1.0))
+                        .unwrap_or(0.0)
+                        .max(0.0);
                     self.nvenc_ok = Some(nvenc_ok);
                     self.hevc_nvenc_ok = Some(hevc_nvenc_ok);
                     let texture = self.texture_from_rgba(ctx, "original_preview", &preview);
@@ -759,6 +786,14 @@ impl PixLiftApp {
                     self.original = Some(Arc::new(preview));
                     self.input_path = Some(path);
                     self.reset_view();
+                }
+                Ok(MediaMsg::Preview { generation, preview }) => {
+                    if generation != self.media_gen {
+                        continue;
+                    }
+                    let texture = self.texture_from_rgba(ctx, "original_preview", &preview);
+                    self.original_tex = Some(texture);
+                    self.original = Some(Arc::new(preview));
                 }
                 Ok(MediaMsg::Failed { generation, error }) => {
                     if generation != self.media_gen {
@@ -774,6 +809,41 @@ impl PixLiftApp {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
+        }
+    }
+
+    fn reextract_preview(&mut self, ctx: &Context) {
+        let Some(path) = self.input_path.clone() else {
+            return;
+        };
+        let Some(info) = self.video.clone() else {
+            return;
+        };
+        self.media_gen = self.media_gen.wrapping_add(1);
+        let generation = self.media_gen;
+        let media_tx = self.media_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let timestamp = self.preview_time;
+        let spawned = std::thread::Builder::new()
+            .name("pixlift-media".to_string())
+            .spawn(move || {
+                let result = (|| -> Result<RgbaImage, String> {
+                    let tools = video::resolve_tools().map_err(|e| format!("{e:#}"))?;
+                    video::extract_preview_frame(&tools, &path, &info, timestamp)
+                        .map_err(|e| format!("{e:#}"))
+                })();
+                match result {
+                    Ok(preview) => {
+                        let _ = media_tx.send(MediaMsg::Preview { generation, preview });
+                    }
+                    Err(error) => {
+                        let _ = media_tx.send(MediaMsg::Failed { generation, error });
+                    }
+                }
+                repaint_ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.error = Some("Failed to start preview extraction.".to_string());
         }
     }
 
@@ -806,6 +876,8 @@ impl PixLiftApp {
                     self.upscaled_scale = result.scale;
                     self.device_label = Some(result.device_label);
                     self.last_elapsed = Some(result.elapsed);
+                    self.last_upscale_strength = self.blend_strength;
+                    self.last_upscale_grain = self.grain;
                     self.finish_run();
                     self.error = None;
                     self.saved = None;
@@ -1006,7 +1078,12 @@ impl PixLiftApp {
                     let tools = video::resolve_tools().map_err(|error| format!("{error:#}"))?;
                     let info = video::probe_video(&tools, &path)
                         .map_err(|error| format!("{error:#}"))?;
-                    let preview = video::extract_preview_frame(&tools, &path, &info)
+                    let initial_ts = info
+                        .duration_secs
+                        .map(|d| (d * 0.1).min(1.0))
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let preview = video::extract_preview_frame(&tools, &path, &info, initial_ts)
                         .map_err(|error| format!("{error:#}"))?;
                     // Cache NVENC self-test results for the planned-output line.
                     let nvenc_ok = video::probe_nvenc(&tools.ffmpeg);
@@ -1077,6 +1154,8 @@ impl PixLiftApp {
             scale: self.scale,
             tile: self.tile,
             overlap: self.overlap,
+            blend_strength: self.blend_strength,
+            grain: self.grain,
             cancel: self.cancel.clone(),
             ctx: ctx.clone(),
         };
@@ -1176,6 +1255,8 @@ impl PixLiftApp {
             overlap: self.overlap,
             encoder: self.video_encoder,
             crf: self.crf,
+            blend_strength: self.blend_strength,
+            grain: self.grain,
             cancel: self.cancel.clone(),
             ctx: ctx.clone(),
         };
@@ -1273,6 +1354,25 @@ impl PixLiftApp {
                 .size(11.0),
         );
 
+        // Preview time scrubber for videos.
+        if let Some(info) = &self.video {
+            if let Some(duration) = info.duration_secs.filter(|d| *d > 0.0) {
+                ui.add_space(4.0);
+                ui.label(RichText::new("PREVIEW TIME").color(TEXT_MUTED).size(11.0).strong());
+                let mut t = self.preview_time;
+                let slider = Slider::new(&mut t, 0.0..=duration)
+                    .show_value(true)
+                    .suffix("s");
+                let response = ui.add(slider);
+                if response.changed() {
+                    self.preview_time = t;
+                }
+                if response.drag_stopped() {
+                    self.reextract_preview(&ctx);
+                }
+            }
+        }
+
         ui.add_space(8.0);
 
         // ---- Model dropdown
@@ -1365,6 +1465,56 @@ impl PixLiftApp {
             format!("Overlap: {} px", self.overlap)
         };
         ui.label(RichText::new(tile_note).color(TEXT_FAINT).size(11.0));
+
+        ui.add_space(8.0);
+
+        // ---- Realism section
+        section_title(ui, "REALISM");
+        ui.horizontal(|ui| {
+            if ui.small_button("Full AI").clicked() {
+                self.blend_strength = 1.0;
+                self.grain = 0;
+            }
+            if ui.small_button("Clean").clicked() {
+                self.blend_strength = 0.75;
+                self.grain = 0;
+            }
+            if ui.small_button("Natural").clicked() {
+                self.blend_strength = 0.65;
+                self.grain = 2;
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(RichText::new("AI Strength").color(TEXT_MUTED).size(12.0));
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = (full_w - 64.0).max(60.0);
+            let mut pct = (self.blend_strength * 100.0).round() as i32;
+            if ui
+                .add(Slider::new(&mut pct, 0..=100).show_value(true).suffix("%"))
+                .changed()
+            {
+                self.blend_strength = pct as f32 / 100.0;
+            }
+        });
+        ui.label(RichText::new("Film Grain").color(TEXT_MUTED).size(12.0));
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = (full_w - 64.0).max(60.0);
+            let mut grain = self.grain as i32;
+            if ui.add(Slider::new(&mut grain, 0..=12).show_value(true)).changed() {
+                self.grain = grain as u32;
+            }
+        });
+        if self.upscaled.is_some()
+            && (self.blend_strength != self.last_upscale_strength
+                || self.grain != self.last_upscale_grain)
+        {
+            ui.label(
+                RichText::new("Click Preview Frame to refresh")
+                    .color(TEXT_FAINT)
+                    .size(11.0)
+                    .italics(),
+            );
+        }
 
         ui.add_space(8.0);
 
