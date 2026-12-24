@@ -37,6 +37,24 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// How many bytes of FFmpeg `stderr` to keep per process (ring/tail buffer).
 const STDERR_TAIL_LIMIT: usize = 8 * 1024;
+/// First complete `stderr` lines kept for error reports.
+const STDERR_HEAD_LINES: usize = 12;
+/// Maximum character budget for the first-line section.
+const STDERR_HEAD_CHARS: usize = 900;
+/// Maximum number of keyword-matched `stderr` lines kept.
+const STDERR_KEY_LINES: usize = 8;
+/// Maximum character budget for the keyword-matched section.
+const STDERR_KEY_CHARS: usize = 500;
+/// Maximum characters kept from the tail of `stderr`.
+const STDERR_TAIL_CHARS: usize = 700;
+/// Keywords that usually mark the root cause of an FFmpeg failure
+/// (compared case-insensitively).
+const STDERR_KEY_WORDS: [&str; 6] = ["exceeds", "error", "invalid", "could not", "failed", "nvenc"];
+
+/// Hardware dimension limit of `h264_nvenc` in pixels per side.
+pub const H264_NVENC_MAX_DIM: u32 = 4096;
+/// Hardware dimension limit of `hevc_nvenc` in pixels per side.
+pub const HEVC_NVENC_MAX_DIM: u32 = 8192;
 
 /// Video file extensions recognized as input media.
 pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mkv", "mov", "webm", "avi"];
@@ -73,6 +91,7 @@ pub struct FfmpegReport {
     pub ffmpeg_version: String,
     pub ffprobe_version: String,
     pub nvenc_ok: bool,
+    pub hevc_nvenc_ok: bool,
 }
 
 fn executable_names(base: &str) -> Vec<String> {
@@ -171,10 +190,10 @@ pub fn tool_version_line(tool: &Path) -> Result<String> {
     Ok(line.to_string())
 }
 
-/// True when a tiny synthetic `h264_nvenc` encode succeeds on this GPU and
-/// driver. Do not trust `ffmpeg -encoders` alone: listings include encoders
-/// that fail at run time.
-pub fn probe_nvenc(ffmpeg: &Path) -> bool {
+/// Run a tiny synthetic null encode with `codec` to check that the encoder
+/// really works on this GPU and driver. Do not trust `ffmpeg -encoders`
+/// alone: listings include encoders that fail at run time.
+fn probe_encoder(ffmpeg: &Path, codec: &str) -> bool {
     let spawned = hidden_command(ffmpeg)
         .args([
             "-hide_banner",
@@ -186,7 +205,7 @@ pub fn probe_nvenc(ffmpeg: &Path) -> bool {
             "-i",
             "color=black:s=256x256:d=0.1",
             "-c:v",
-            "h264_nvenc",
+            codec,
             "-f",
             "null",
             "-",
@@ -201,17 +220,31 @@ pub fn probe_nvenc(ffmpeg: &Path) -> bool {
     matches!(child.wait(), Ok(status) if status.success())
 }
 
-/// Resolve the binaries, read their versions, and run the NVENC self-test.
+/// True when a tiny synthetic `h264_nvenc` encode succeeds on this GPU and
+/// driver.
+pub fn probe_nvenc(ffmpeg: &Path) -> bool {
+    probe_encoder(ffmpeg, "h264_nvenc")
+}
+
+/// True when a tiny synthetic `hevc_nvenc` encode succeeds on this GPU and
+/// driver.
+pub fn probe_hevc_nvenc(ffmpeg: &Path) -> bool {
+    probe_encoder(ffmpeg, "hevc_nvenc")
+}
+
+/// Resolve the binaries, read their versions, and run both NVENC self-tests.
 pub fn check_ffmpeg() -> Result<FfmpegReport> {
     let tools = resolve_tools()?;
     let ffmpeg_version = tool_version_line(&tools.ffmpeg)?;
     let ffprobe_version = tool_version_line(&tools.ffprobe)?;
     let nvenc_ok = probe_nvenc(&tools.ffmpeg);
+    let hevc_nvenc_ok = probe_hevc_nvenc(&tools.ffmpeg);
     Ok(FfmpegReport {
         tools,
         ffmpeg_version,
         ffprobe_version,
         nvenc_ok,
+        hevc_nvenc_ok,
     })
 }
 
@@ -536,10 +569,15 @@ pub fn temp_output_path(output: &Path) -> Result<PathBuf> {
 /// Encoder choice requested by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoEncoder {
-    /// NVENC when the self-test passes, otherwise x264.
+    /// NVENC when the self-test passes, otherwise x264. Outputs over
+    /// `4096x4096` route to `hevc_nvenc` when available.
     Auto,
-    /// Force `h264_nvenc`; fails clearly when the self-test fails.
+    /// Force `h264_nvenc`; fails clearly when the self-test fails or the
+    /// output exceeds 4096 px on a side.
     Nvenc,
+    /// Force `hevc_nvenc`; fails clearly when the self-test fails or the
+    /// output exceeds 8192 px on a side.
+    HevcNvenc,
     /// Force `libx264`.
     X264,
 }
@@ -548,43 +586,98 @@ pub enum VideoEncoder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedEncoder {
     Nvenc,
+    HevcNvenc,
     X264,
 }
 
 impl ResolvedEncoder {
-    /// Short badge / status label: `"NVENC"` or `"x264"`.
+    /// Short badge / status label: `"H.264 NVENC"`, `"HEVC NVENC"`,
+    /// or `"x264"`.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Nvenc => "NVENC",
+            Self::Nvenc => "H.264 NVENC",
+            Self::HevcNvenc => "HEVC NVENC",
             Self::X264 => "x264",
         }
     }
 
-    /// FFmpeg encoder name: `"h264_nvenc"` or `"libx264"`.
+    /// FFmpeg encoder name: `"h264_nvenc"`, `"hevc_nvenc"`, or
+    /// `"libx264"`.
     pub fn codec_name(self) -> &'static str {
         match self {
             Self::Nvenc => "h264_nvenc",
+            Self::HevcNvenc => "hevc_nvenc",
             Self::X264 => "libx264",
         }
     }
 }
 
-/// Pick the encoder that will run. `nvenc_available` comes from
-/// [`probe_nvenc`], not from an encoder listing.
-pub fn resolve_encoder(choice: VideoEncoder, nvenc_available: bool) -> Result<ResolvedEncoder> {
+/// Fail fast when an encoder cannot encode `out_w`x`out_h` because of its
+/// hardware dimension limit.
+pub fn check_encoder_dimensions(encoder: ResolvedEncoder, out_w: u32, out_h: u32) -> Result<()> {
+    match encoder {
+        ResolvedEncoder::Nvenc
+            if out_w > H264_NVENC_MAX_DIM || out_h > H264_NVENC_MAX_DIM =>
+        {
+            bail!(
+                "h264_nvenc supports max {H264_NVENC_MAX_DIM}x{H264_NVENC_MAX_DIM} (requested {out_w}x{out_h}). Switch Encoder to Auto, HEVC NVENC, or x264."
+            )
+        }
+        ResolvedEncoder::HevcNvenc
+            if out_w > HEVC_NVENC_MAX_DIM || out_h > HEVC_NVENC_MAX_DIM =>
+        {
+            bail!(
+                "hevc_nvenc supports max {HEVC_NVENC_MAX_DIM}x{HEVC_NVENC_MAX_DIM} (requested {out_w}x{out_h}). Switch Encoder to x264."
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Pick the encoder that will run. `nvenc_ok` and `hevc_nvenc_ok` come from
+/// [`probe_nvenc`] / [`probe_hevc_nvenc`], not from an encoder listing.
+/// Outputs that exceed the `h264_nvenc` limit of 4096 px per side route to
+/// `hevc_nvenc` (limit 8192 px) in `Auto` mode, and fall back to `libx264`.
+pub fn resolve_encoder(
+    choice: VideoEncoder,
+    out_w: u32,
+    out_h: u32,
+    nvenc_ok: bool,
+    hevc_nvenc_ok: bool,
+) -> Result<ResolvedEncoder> {
     Ok(match choice {
         VideoEncoder::Auto => {
-            if nvenc_available {
-                ResolvedEncoder::Nvenc
+            if out_w <= H264_NVENC_MAX_DIM && out_h <= H264_NVENC_MAX_DIM {
+                if nvenc_ok {
+                    ResolvedEncoder::Nvenc
+                } else {
+                    ResolvedEncoder::X264
+                }
+            } else if out_w <= HEVC_NVENC_MAX_DIM
+                && out_h <= HEVC_NVENC_MAX_DIM
+                && hevc_nvenc_ok
+            {
+                ResolvedEncoder::HevcNvenc
             } else {
                 ResolvedEncoder::X264
             }
         }
         VideoEncoder::Nvenc => {
-            if nvenc_available {
+            check_encoder_dimensions(ResolvedEncoder::Nvenc, out_w, out_h)?;
+            if nvenc_ok {
                 ResolvedEncoder::Nvenc
             } else {
-                bail!("NVENC self-test failed on this GPU/driver. Choose Auto or x264.");
+                bail!(
+                    "H.264 NVENC self-test failed on this GPU/driver. Choose Auto, HEVC NVENC, or x264."
+                );
+            }
+        }
+        VideoEncoder::HevcNvenc => {
+            check_encoder_dimensions(ResolvedEncoder::HevcNvenc, out_w, out_h)?;
+            if hevc_nvenc_ok {
+                ResolvedEncoder::HevcNvenc
+            } else {
+                bail!("HEVC NVENC self-test failed on this GPU/driver. Choose Auto or x264.");
             }
         }
         VideoEncoder::X264 => ResolvedEncoder::X264,
@@ -715,6 +808,30 @@ pub fn encoder_args(
             ]
             .map(String::from),
         ),
+        ResolvedEncoder::HevcNvenc => {
+            args.extend(
+                [
+                    "-c:v",
+                    "hevc_nvenc",
+                    "-preset",
+                    "p5",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    crf.as_str(),
+                    "-b:v",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+                .map(String::from),
+            );
+            // MP4/MOV need the `hvc1` tag so Windows and QuickTime players
+            // recognize the HEVC stream cleanly.
+            if matches!(container, OutputContainer::Mp4 | OutputContainer::Mov) {
+                args.extend(["-tag:v", "hvc1"].map(String::from));
+            }
+        }
     }
     if matches!(container, OutputContainer::Mp4 | OutputContainer::Mov) {
         args.extend(["-movflags", "+faststart"].map(String::from));
@@ -852,33 +969,125 @@ fn preview_frame_at(
 
 // ------------------------------------------------------------- video pipe
 
-/// Drain a child process `stderr` on a dedicated thread into a bounded tail
-/// buffer. This prevents FFmpeg from blocking on a full pipe buffer on
-/// Windows.
+/// Bounded collector for one FFmpeg `stderr` stream. It keeps the FIRST
+/// complete lines (where root-cause messages like dimension-limit errors
+/// appear), keyword-matched lines, and the LAST bytes (shutdown output).
+struct StderrCapture {
+    head: Vec<String>,
+    key_lines: Vec<String>,
+    tail: VecDeque<u8>,
+    partial: Vec<u8>,
+}
+
+impl StderrCapture {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            key_lines: Vec::new(),
+            tail: VecDeque::with_capacity(STDERR_TAIL_LIMIT),
+            partial: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.tail.len() == STDERR_TAIL_LIMIT {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(byte);
+            if byte == b'\n' {
+                let line_bytes = std::mem::take(&mut self.partial);
+                self.push_line(&line_bytes);
+            } else {
+                self.partial.push(byte);
+            }
+        }
+    }
+
+    fn push_line(&mut self, bytes: &[u8]) {
+        let line = String::from_utf8_lossy(bytes).trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        let lower = line.to_ascii_lowercase();
+        let is_key = STDERR_KEY_WORDS.iter().any(|word| lower.contains(word));
+        if self.head.len() < STDERR_HEAD_LINES {
+            self.head.push(line.clone());
+        }
+        if is_key
+            && self.key_lines.len() < STDERR_KEY_LINES
+            && !self.head.contains(&line)
+            && !self.key_lines.contains(&line)
+        {
+            self.key_lines.push(line);
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if !self.partial.is_empty() {
+            let bytes = std::mem::take(&mut self.partial);
+            self.push_line(&bytes);
+        }
+        let head = cap_lines(&self.head, STDERR_HEAD_CHARS);
+        let key = cap_lines(&self.key_lines, STDERR_KEY_CHARS);
+        let tail_bytes: Vec<u8> = self.tail.into_iter().collect();
+        let tail_full = String::from_utf8_lossy(&tail_bytes);
+        let tail = tail_chars(&tail_full, STDERR_TAIL_CHARS);
+
+        let head_text = head.join("\n");
+        let key_text = key.join("\n");
+        let mut sections: Vec<String> = Vec::new();
+        if !head_text.is_empty() {
+            sections.push(head_text.clone());
+        }
+        if !key_text.is_empty() {
+            sections.push(key_text.clone());
+        }
+        // Only add the tail when it is not already shown above.
+        if !tail.is_empty() && !head_text.contains(&tail) && !key_text.contains(&tail) {
+            sections.push(tail);
+        }
+        sections.join("\n...\n")
+    }
+}
+
+/// Keep whole lines until `max_chars` is reached.
+fn cap_lines(lines: &[String], max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in lines {
+        let len = line.chars().count() + 1;
+        if used + len > max_chars {
+            if out.is_empty() {
+                out.push(tail_chars(line, max_chars));
+            }
+            break;
+        }
+        used += len;
+        out.push(line.clone());
+    }
+    out
+}
+
+/// Drain a child process `stderr` on a dedicated thread into a bounded
+/// capture. This prevents FFmpeg from blocking on a full pipe buffer on
+/// Windows. The thread must be joined before the captured text is used.
 fn spawn_log_drain<R: Read + Send + 'static>(
     mut reader: R,
     name: &str,
 ) -> std::thread::JoinHandle<String> {
     let spawned = std::thread::Builder::new().name(name.to_string()).spawn(move || {
-        let mut tail: VecDeque<u8> = VecDeque::with_capacity(STDERR_TAIL_LIMIT);
+        let mut capture = StderrCapture::new();
         let mut chunk = [0u8; 4096];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(read) => {
-                    for &byte in &chunk[..read] {
-                        if tail.len() == STDERR_TAIL_LIMIT {
-                            tail.pop_front();
-                        }
-                        tail.push_back(byte);
-                    }
-                }
+                Ok(read) => capture.feed(&chunk[..read]),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        let bytes: Vec<u8> = tail.into_iter().collect();
-        String::from_utf8_lossy(&bytes).trim().to_string()
+        capture.finish()
     });
     match spawned {
         Ok(handle) => handle,
@@ -906,27 +1115,24 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn stderr_suffix(tail: &str) -> String {
-    if tail.trim().is_empty() {
-        "FFmpeg printed no error output.".to_string()
-    } else {
-        format!("FFmpeg error output:\n{}", tail_chars(tail, 1200))
-    }
+/// Summary line that names the encoder and the output size when encoding
+/// fails, for example `Encoder h264_nvenc failed for 2880x5120`.
+fn encoder_failure_summary(encoder: ResolvedEncoder, out_w: u32, out_h: u32) -> String {
+    format!("Encoder {} failed for {out_w}x{out_h}", encoder.codec_name())
 }
 
-fn with_ffmpeg_tails(error: anyhow::Error, decoder_tail: &str, encoder_tail: &str) -> anyhow::Error {
+/// Append the captured decoder and encoder `stderr` sections to `error`.
+fn with_ffmpeg_outputs(
+    error: anyhow::Error,
+    decoder_output: &str,
+    encoder_output: &str,
+) -> anyhow::Error {
     let mut message = format!("{error:#}");
-    if !decoder_tail.trim().is_empty() {
-        message.push_str(&format!(
-            "\nFFmpeg decoder output:\n{}",
-            tail_chars(decoder_tail, 800)
-        ));
+    if !decoder_output.trim().is_empty() {
+        message.push_str(&format!("\nFFmpeg decoder output:\n{decoder_output}"));
     }
-    if !encoder_tail.trim().is_empty() {
-        message.push_str(&format!(
-            "\nFFmpeg encoder output:\n{}",
-            tail_chars(encoder_tail, 800)
-        ));
+    if !encoder_output.trim().is_empty() {
+        message.push_str(&format!("\nFFmpeg encoder output:\n{encoder_output}"));
     }
     anyhow!(message)
 }
@@ -1006,6 +1212,9 @@ pub fn upscale_video(
     if out_w % 2 != 0 || out_h % 2 != 0 {
         bail!("Output dimensions {out_w}x{out_h} must be even for yuv420p encoding");
     }
+    // Safety net: fail before any FFmpeg process starts when the chosen
+    // encoder cannot handle this output size.
+    check_encoder_dimensions(settings.encoder, out_w, out_h)?;
     if input == output {
         bail!("The output path cannot be the same as the input path");
     }
@@ -1137,7 +1346,8 @@ pub fn upscale_video(
         }
         if let Err(error) = writer.write_all(&rgb_out) {
             fatal = Some(anyhow!(
-                "Failed to write an upscaled frame to the FFmpeg encoder: {error}"
+                "{} while writing an upscaled frame: {error}",
+                encoder_failure_summary(settings.encoder, out_w, out_h)
             ));
             break;
         }
@@ -1179,10 +1389,12 @@ pub fn upscale_video(
         kill_child(&mut encoder);
         let _ = decoder.wait();
         let _ = encoder.wait();
+        // Join both stderr readers BEFORE building the error so the root
+        // cause line is present when a pipe write fails with a broken pipe.
         let dec_tail = dec_log.join().unwrap_or_default();
         let enc_tail = enc_log.join().unwrap_or_default();
         let _ = std::fs::remove_file(&temp_path);
-        return Err(with_ffmpeg_tails(error, &dec_tail, &enc_tail));
+        return Err(with_ffmpeg_outputs(error, &dec_tail, &enc_tail));
     }
 
     let encoder_status = encoder.wait();
@@ -1195,25 +1407,37 @@ pub fn upscale_video(
 
     let failure: Option<anyhow::Error> = if !decoder_ok {
         Some(match decoder_status {
-            Ok(status) => anyhow!(
-                "FFmpeg decoder exited with {status}. {}",
-                stderr_suffix(&dec_tail)
+            Ok(status) => with_ffmpeg_outputs(
+                anyhow!(
+                    "FFmpeg decoder exited with {status} while decoding {}x{} for {out_w}x{out_h} output",
+                    info.width,
+                    info.height
+                ),
+                &dec_tail,
+                &enc_tail,
             ),
             Err(error) => anyhow!("Failed to wait for the FFmpeg decoder: {error}"),
         })
     } else if !encoder_ok {
         Some(match encoder_status {
-            Ok(status) => anyhow!(
-                "FFmpeg encoder exited with {status}. {}",
-                stderr_suffix(&enc_tail)
+            Ok(status) => with_ffmpeg_outputs(
+                anyhow!(
+                    "{} ({status}).",
+                    encoder_failure_summary(settings.encoder, out_w, out_h)
+                ),
+                &dec_tail,
+                &enc_tail,
             ),
             Err(error) => anyhow!("Failed to wait for the FFmpeg encoder: {error}"),
         })
     } else if frames == 0 {
-        Some(anyhow!(
-            "FFmpeg decoded no video frames from '{}'. {}",
-            input.display(),
-            stderr_suffix(&dec_tail)
+        Some(with_ffmpeg_outputs(
+            anyhow!(
+                "FFmpeg decoded no video frames from '{}' for {out_w}x{out_h} output.",
+                input.display()
+            ),
+            &dec_tail,
+            &enc_tail,
         ))
     } else {
         None
@@ -1605,16 +1829,205 @@ mod tests {
 
     #[test]
     fn encoder_resolution_follows_auto_and_nvenc_probe_rules() {
-        assert_eq!(resolve_encoder(VideoEncoder::Auto, true).unwrap(), ResolvedEncoder::Nvenc);
-        assert_eq!(resolve_encoder(VideoEncoder::Auto, false).unwrap(), ResolvedEncoder::X264);
-        assert_eq!(resolve_encoder(VideoEncoder::Nvenc, true).unwrap(), ResolvedEncoder::Nvenc);
-        assert!(resolve_encoder(VideoEncoder::Nvenc, false).is_err());
-        assert_eq!(resolve_encoder(VideoEncoder::X264, true).unwrap(), ResolvedEncoder::X264);
-        assert_eq!(resolve_encoder(VideoEncoder::X264, false).unwrap(), ResolvedEncoder::X264);
-        assert_eq!(ResolvedEncoder::Nvenc.label(), "NVENC");
+        // Landscape 1440x2560 with Auto: within 4096 -> h264_nvenc.
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 1440, 2560, true, true).unwrap(),
+            ResolvedEncoder::Nvenc
+        );
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 1440, 2560, true, false).unwrap(),
+            ResolvedEncoder::Nvenc
+        );
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 1440, 2560, false, true).unwrap(),
+            ResolvedEncoder::X264
+        );
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Nvenc, 1440, 2560, true, true).unwrap(),
+            ResolvedEncoder::Nvenc
+        );
+        assert!(resolve_encoder(VideoEncoder::Nvenc, 1440, 2560, false, true).is_err());
+        assert_eq!(
+            resolve_encoder(VideoEncoder::HevcNvenc, 1440, 2560, false, true).unwrap(),
+            ResolvedEncoder::HevcNvenc
+        );
+        assert!(resolve_encoder(VideoEncoder::HevcNvenc, 1440, 2560, true, false).is_err());
+        assert_eq!(
+            resolve_encoder(VideoEncoder::X264, 1440, 2560, true, true).unwrap(),
+            ResolvedEncoder::X264
+        );
+        assert_eq!(
+            resolve_encoder(VideoEncoder::X264, 1440, 2560, false, false).unwrap(),
+            ResolvedEncoder::X264
+        );
+    }
+
+    #[test]
+    fn auto_routes_over_4096_outputs_to_hevc_nvenc_or_x264() {
+        // Reproduced bug: 720x1280 @ 4x = 2880x5120 exceeds h264_nvenc 4096.
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 2880, 5120, true, true).unwrap(),
+            ResolvedEncoder::HevcNvenc
+        );
+        // HEVC NVENC unavailable: Auto falls back to libx264.
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 2880, 5120, true, false).unwrap(),
+            ResolvedEncoder::X264
+        );
+        // Exactly 4096 still fits h264_nvenc; 4097 routes to HEVC.
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 4096, 4096, true, true).unwrap(),
+            ResolvedEncoder::Nvenc
+        );
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 4097, 100, true, true).unwrap(),
+            ResolvedEncoder::HevcNvenc
+        );
+        // Over 8192: neither NVENC encoder fits, so x264 runs.
+        assert_eq!(
+            resolve_encoder(VideoEncoder::Auto, 8193, 100, true, true).unwrap(),
+            ResolvedEncoder::X264
+        );
+    }
+
+    #[test]
+    fn manual_nvenc_fails_fast_over_4096_with_clear_message() {
+        let error = resolve_encoder(VideoEncoder::Nvenc, 2880, 5120, true, true)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "h264_nvenc supports max 4096x4096 (requested 2880x5120). Switch Encoder to Auto, HEVC NVENC, or x264."
+        );
+        assert!(resolve_encoder(VideoEncoder::Nvenc, 4097, 100, true, true).is_err());
+        assert!(resolve_encoder(VideoEncoder::Nvenc, 100, 4097, true, true).is_err());
+        // Exactly 4096 is allowed.
+        assert!(resolve_encoder(VideoEncoder::Nvenc, 4096, 4096, true, true).is_ok());
+    }
+
+    #[test]
+    fn manual_hevc_nvenc_fails_fast_over_8192_with_clear_message() {
+        assert_eq!(
+            resolve_encoder(VideoEncoder::HevcNvenc, 2880, 5120, true, true).unwrap(),
+            ResolvedEncoder::HevcNvenc
+        );
+        assert!(resolve_encoder(VideoEncoder::HevcNvenc, 8192, 8192, true, true).is_ok());
+        let error = resolve_encoder(VideoEncoder::HevcNvenc, 9000, 100, true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("8192x8192") && error.contains("9000x100") && error.contains("x264"),
+            "unexpected message: {error}"
+        );
+        assert!(resolve_encoder(VideoEncoder::HevcNvenc, 100, 8193, true, true).is_err());
+    }
+
+    #[test]
+    fn encoder_labels_and_codec_names_match_ffmpeg_names() {
+        assert_eq!(ResolvedEncoder::Nvenc.label(), "H.264 NVENC");
         assert_eq!(ResolvedEncoder::Nvenc.codec_name(), "h264_nvenc");
+        assert_eq!(ResolvedEncoder::HevcNvenc.label(), "HEVC NVENC");
+        assert_eq!(ResolvedEncoder::HevcNvenc.codec_name(), "hevc_nvenc");
         assert_eq!(ResolvedEncoder::X264.label(), "x264");
         assert_eq!(ResolvedEncoder::X264.codec_name(), "libx264");
+    }
+
+    #[test]
+    fn check_encoder_dimensions_enforces_hardware_limits() {
+        assert!(check_encoder_dimensions(ResolvedEncoder::Nvenc, 4096, 4096).is_ok());
+        assert!(check_encoder_dimensions(ResolvedEncoder::Nvenc, 4097, 4096).is_err());
+        assert!(check_encoder_dimensions(ResolvedEncoder::HevcNvenc, 8192, 8192).is_ok());
+        assert!(check_encoder_dimensions(ResolvedEncoder::HevcNvenc, 8192, 8193).is_err());
+        // x264 has no such limit.
+        assert!(check_encoder_dimensions(ResolvedEncoder::X264, 16384, 16384).is_ok());
+    }
+
+    #[test]
+    fn hevc_nvenc_args_use_required_recipe_and_hvc1_tag_for_mp4_and_mov() {
+        for (container, expect_tag) in [
+            (OutputContainer::Mp4, true),
+            (OutputContainer::Mov, true),
+            (OutputContainer::Mkv, false),
+        ] {
+            let args = encoder_args(
+                Path::new("input.mp4"),
+                2880,
+                5120,
+                "30/1",
+                settings(ResolvedEncoder::HevcNvenc, 18),
+                container,
+                Some("aac"),
+                Path::new("out.tmp"),
+            );
+            assert!(contains_seq(
+                &args,
+                &[
+                    "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-b:v",
+                    "0", "-pix_fmt", "yuv420p"
+                ]
+            ));
+            assert_eq!(
+                contains_seq(&args, &["-tag:v", "hvc1"]),
+                expect_tag,
+                "hvc1 tag mismatch for {container:?}"
+            );
+        }
+        // H.264 output never carries the hvc1 tag.
+        let h264 = encoder_args(
+            Path::new("input.mp4"),
+            640,
+            360,
+            "30/1",
+            settings(ResolvedEncoder::Nvenc, 18),
+            OutputContainer::Mp4,
+            None,
+            Path::new("out.tmp"),
+        );
+        assert!(!contains_seq(&h264, &["-tag:v", "hvc1"]));
+    }
+
+    // ---- FFmpeg stderr capture
+
+    #[test]
+    fn stderr_capture_keeps_first_lines_key_lines_and_tail() {
+        let mut capture = StderrCapture::new();
+        capture.feed(b"[h264_nvenc @ 0001] InitializeEncoder failed: invalid param (1)\n");
+        capture.feed(b"[h264_nvenc @ 0001] Width 2880 exceeds maximum 4096\n");
+        for index in 0..40 {
+            let line = format!("shutdown line {index} padding padding padding\n");
+            capture.feed(line.as_bytes());
+        }
+        capture.feed(b"[h264_nvenc @ 0001] Failed to set dimensions\n");
+        let output = capture.finish();
+        // First lines are kept, even far away from the tail.
+        assert!(output.contains("InitializeEncoder failed: invalid param"));
+        assert!(output.contains("Width 2880 exceeds maximum 4096"));
+        // Keyword line from the middle is kept.
+        assert!(output.contains("Failed to set dimensions"));
+        // Tail is kept too.
+        assert!(output.contains("shutdown line 39"));
+        // Output stays bounded.
+        assert!(output.chars().count() < 2600);
+    }
+
+    #[test]
+    fn stderr_capture_handles_short_split_and_empty_output() {
+        // Short output: head covers everything, no duplicated sections.
+        let mut capture = StderrCapture::new();
+        capture.feed(b"Error opening input\nNo such file\n");
+        let output = capture.finish();
+        assert!(output.contains("Error opening input"));
+        assert!(output.contains("No such file"));
+        assert!(!output.contains("..."));
+
+        // Chunk split inside a line still yields the complete line.
+        let mut capture = StderrCapture::new();
+        capture.feed(b"[hevc_nv");
+        capture.feed(b"enc] Failed to init\n");
+        assert!(capture.finish().contains("[hevc_nvenc] Failed to init"));
+
+        // Empty stderr yields an empty string.
+        assert_eq!(StderrCapture::new().finish(), "");
     }
 
     // ---- ffprobe JSON parsing

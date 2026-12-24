@@ -24,7 +24,7 @@ USAGE:
                   [--scale 2|4] [--tile 256] [--overlap 16] [--gpu <id|auto|cpu>]
   pixlift upscale-video --input <path> --output <path> --model <onnx_path>
                   [--scale 2|4] [--tile 256] [--overlap 16] [--gpu <id|auto|cpu>]
-                  [--encoder auto|nvenc|x264] [--crf 18]
+                  [--encoder auto|nvenc|hevc|x264] [--crf 18]
   pixlift help
 
 COMMANDS:
@@ -32,7 +32,7 @@ COMMANDS:
   list-gpus     List DXGI adapters and mark the recommended dedicated GPU
                 (add --json for machine-readable output)
   check-ffmpeg  Show the resolved ffmpeg/ffprobe paths and versions, and
-                whether the h264_nvenc self-test passes
+                whether the H.264 and HEVC NVENC self-tests pass
   upscale       Upscale one image with a Real-ESRGAN 4x ONNX model
   upscale-video Stream upscale a video (zero temp PNG files) and encode it
   help          Show this help
@@ -54,7 +54,10 @@ OPTIONS for upscale-video:
   --tile <pixels>    Model tile size (default: 256)
   --overlap <pixels> Tile overlap margin (default: 16)
   --gpu <id|auto|cpu> GPU adapter id from list-gpus, auto, or cpu (default: auto)
-  --encoder <auto|nvenc|x264> Video encoder (default: auto)
+  --encoder <auto|nvenc|hevc|x264>
+                    Video encoder. Aliases: h264_nvenc, hevc_nvenc
+                    (default: auto; outputs over 4096 px use hevc_nvenc
+                    when available, otherwise libx264)
   --crf <0..51>      Quality: lower is better (default: 18)
 ";
 
@@ -364,11 +367,12 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
             "--encoder" => {
                 encoder = match value.to_ascii_lowercase().as_str() {
                     "auto" => VideoEncoder::Auto,
-                    "nvenc" => VideoEncoder::Nvenc,
+                    "nvenc" | "h264_nvenc" => VideoEncoder::Nvenc,
+                    "hevc" | "hevc_nvenc" => VideoEncoder::HevcNvenc,
                     "x264" => VideoEncoder::X264,
                     other => {
                         return Err(format!(
-                            "Invalid --encoder value: {other} (expected auto, nvenc, or x264)"
+                            "Invalid --encoder value: {other} (expected auto, nvenc, hevc, or x264)"
                         ))
                     }
                 };
@@ -416,9 +420,14 @@ fn run_check_ffmpeg() -> Result<()> {
     println!("FFprobe: {}", report.tools.ffprobe.display());
     println!("  {}", report.ffprobe_version);
     if report.nvenc_ok {
-        println!("NVENC:   available (h264_nvenc self-test passed)");
+        println!("H.264 NVENC: available (h264_nvenc self-test passed)");
     } else {
-        println!("NVENC:   unavailable (h264_nvenc self-test failed; Auto will use libx264)");
+        println!("H.264 NVENC: unavailable (h264_nvenc self-test failed; Auto will use libx264)");
+    }
+    if report.hevc_nvenc_ok {
+        println!("HEVC NVENC:  available (hevc_nvenc self-test passed)");
+    } else {
+        println!("HEVC NVENC:  unavailable (hevc_nvenc self-test failed; Auto will use libx264 for outputs over 4096 px)");
     }
     Ok(())
 }
@@ -574,12 +583,22 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
         }
     );
 
-    let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
-    println!("Device: {}", engine.device_label());
-
+    // Pick the encoder BEFORE loading the model or starting FFmpeg, so
+    // unsupported sizes fail fast with a clear message.
+    let out_w = info.width.saturating_mul(args.scale);
+    let out_h = info.height.saturating_mul(args.scale);
     let resolved = match args.encoder {
-        VideoEncoder::X264 => ResolvedEncoder::X264,
-        choice => video::resolve_encoder(choice, video::probe_nvenc(&tools.ffmpeg))?,
+        VideoEncoder::X264 => {
+            video::check_encoder_dimensions(ResolvedEncoder::X264, out_w, out_h)?;
+            ResolvedEncoder::X264
+        }
+        choice => video::resolve_encoder(
+            choice,
+            out_w,
+            out_h,
+            video::probe_nvenc(&tools.ffmpeg),
+            video::probe_hevc_nvenc(&tools.ffmpeg),
+        )?,
     };
     println!(
         "Encoder: {} ({}), CRF {}",
@@ -587,6 +606,9 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
         resolved.codec_name(),
         args.crf
     );
+
+    let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
+    println!("Device: {}", engine.device_label());
 
     let cancel = AtomicBool::new(false);
     let mut on_progress = |progress: video::VideoProgress| {
@@ -625,8 +647,8 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
             println!(
                 "Output: {} ({}x{}, {} frames)",
                 result.output_path.display(),
-                info.width * args.scale,
-                info.height * args.scale,
+                out_w,
+                out_h,
                 result.frames
             );
             println!("Done in {:.2}s", started.elapsed().as_secs_f64());

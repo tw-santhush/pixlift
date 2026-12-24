@@ -21,15 +21,15 @@ use std::time::{Duration, Instant};
 use eframe::CreationContext;
 use egui::{
     Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, Context, CursorIcon, FontId,
-    Frame, Layout, Margin, Painter, Panel, Pos2, Rect, RichText, Sense, Slider, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Ui, Vec2,
+    Frame, Layout, Margin, Painter, Panel, Pos2, Rect, RichText, ScrollArea, Sense, Slider, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use image::imageops::FilterType;
 use image::RgbaImage;
 
 use crate::gpu::{self, GpuAdapter};
 use crate::upscaler::{self, Device, Engine, UpscaleOutcome};
-use crate::video::{self, VideoEncoder, VideoInfo};
+use crate::video::{self, ResolvedEncoder, VideoEncoder, VideoInfo};
 
 // ----------------------------------------------------------------- palette
 
@@ -339,8 +339,9 @@ fn spawn_worker(
     let builder = std::thread::Builder::new().name("pixlift-worker".to_string());
     builder.spawn(move || {
         let mut cached: Option<(PathBuf, DeviceChoice, Engine)> = None;
-        // Result of the h264_nvenc self-test, run at most once per worker.
+        // Results of the NVENC self-tests, run at most once per worker.
         let mut nvenc_ok: Option<bool> = None;
+        let mut hevc_nvenc_ok: Option<bool> = None;
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -418,37 +419,41 @@ fn spawn_worker(
                         continue;
                     }
 
-                    let engine = match ensure_engine(
-                        &mut cached,
-                        &request.model_path,
-                        request.device,
-                        &msg_tx,
-                        &ctx,
-                    ) {
-                        Ok(engine) => engine,
-                        Err(message) => {
-                            let _ = msg_tx.send(WorkerMsg::VideoFinished(Err(message)));
-                            ctx.request_repaint();
-                            continue;
-                        }
-                    };
-                    let device_label = engine.device_label().to_string();
-                    let _ = msg_tx.send(WorkerMsg::DeviceLabel(device_label.clone()));
-                    ctx.request_repaint();
-
                     let mut encoder_label: Option<String> = None;
+                    let mut device_label = String::new();
                     let outcome = (|| -> Result<video::VideoOutcome, String> {
+                        // Resolve tools and encoder BEFORE loading the model or
+                        // spawning FFmpeg, so unsupported output sizes fail fast.
                         let tools = video::resolve_tools().map_err(|error| format!("{error:#}"))?;
+                        let out_w = request.video.width.saturating_mul(request.scale);
+                        let out_h = request.video.height.saturating_mul(request.scale);
                         let resolved = match request.encoder {
-                            VideoEncoder::X264 => video::ResolvedEncoder::X264,
+                            VideoEncoder::X264 => {
+                                video::check_encoder_dimensions(ResolvedEncoder::X264, out_w, out_h)
+                                    .map_err(|error| format!("{error:#}"))?;
+                                ResolvedEncoder::X264
+                            }
                             choice => {
-                                let ok = *nvenc_ok
+                                let h264_ok = *nvenc_ok
                                     .get_or_insert_with(|| video::probe_nvenc(&tools.ffmpeg));
-                                video::resolve_encoder(choice, ok)
+                                let hevc_ok = *hevc_nvenc_ok
+                                    .get_or_insert_with(|| video::probe_hevc_nvenc(&tools.ffmpeg));
+                                video::resolve_encoder(choice, out_w, out_h, h264_ok, hevc_ok)
                                     .map_err(|error| format!("{error:#}"))?
                             }
                         };
                         encoder_label = Some(resolved.label().to_string());
+
+                        let engine = ensure_engine(
+                            &mut cached,
+                            &request.model_path,
+                            request.device,
+                            &msg_tx,
+                            &ctx,
+                        )?;
+                        device_label = engine.device_label().to_string();
+                        let _ = msg_tx.send(WorkerMsg::DeviceLabel(device_label.clone()));
+                        ctx.request_repaint();
                         let _ = msg_tx.send(WorkerMsg::VideoStarted {
                             total_frames: request.video.estimated_frames.unwrap_or(0),
                             encoder_label: resolved.label().to_string(),
@@ -540,6 +545,8 @@ enum MediaMsg {
         path: PathBuf,
         info: VideoInfo,
         preview: RgbaImage,
+        nvenc_ok: bool,
+        hevc_nvenc_ok: bool,
     },
     Failed {
         generation: u64,
@@ -596,6 +603,8 @@ pub struct PixLiftApp {
     video_fps: f64,
     video_eta: Option<f64>,
     video_encoder_label: Option<String>,
+    nvenc_ok: Option<bool>,
+    hevc_nvenc_ok: Option<bool>,
 
     error: Option<String>,
     saved_note: Option<String>,
@@ -668,6 +677,8 @@ impl PixLiftApp {
             video_fps: 0.0,
             video_eta: None,
             video_encoder_label: None,
+            nvenc_ok: None,
+            hevc_nvenc_ok: None,
             error: worker_error,
             saved_note: None,
             split: 0.5,
@@ -688,12 +699,16 @@ impl PixLiftApp {
                     path,
                     info,
                     preview,
+                    nvenc_ok,
+                    hevc_nvenc_ok,
                 }) => {
                     if generation != self.media_gen {
                         continue;
                     }
                     self.video_loading = None;
                     self.video = Some(info);
+                    self.nvenc_ok = Some(nvenc_ok);
+                    self.hevc_nvenc_ok = Some(hevc_nvenc_ok);
                     let texture = self.texture_from_rgba(ctx, "original_preview", &preview);
                     self.original_tex = Some(texture);
                     self.original = Some(Arc::new(preview));
@@ -940,21 +955,26 @@ impl PixLiftApp {
         let spawned = std::thread::Builder::new()
             .name("pixlift-media".to_string())
             .spawn(move || {
-                let result = (|| -> Result<(VideoInfo, RgbaImage), String> {
+                let result = (|| -> Result<(VideoInfo, RgbaImage, bool, bool), String> {
                     let tools = video::resolve_tools().map_err(|error| format!("{error:#}"))?;
                     let info = video::probe_video(&tools, &path)
                         .map_err(|error| format!("{error:#}"))?;
                     let preview = video::extract_preview_frame(&tools, &path, &info)
                         .map_err(|error| format!("{error:#}"))?;
-                    Ok((info, preview))
+                    // Cache NVENC self-test results for the planned-output line.
+                    let nvenc_ok = video::probe_nvenc(&tools.ffmpeg);
+                    let hevc_nvenc_ok = video::probe_hevc_nvenc(&tools.ffmpeg);
+                    Ok((info, preview, nvenc_ok, hevc_nvenc_ok))
                 })();
                 match result {
-                    Ok((info, preview)) => {
+                    Ok((info, preview, nvenc_ok, hevc_nvenc_ok)) => {
                         let _ = media_tx.send(MediaMsg::Loaded {
                             generation,
                             path: path.clone(),
                             info,
                             preview,
+                            nvenc_ok,
+                            hevc_nvenc_ok,
                         });
                     }
                     Err(error) => {
@@ -1031,6 +1051,21 @@ impl PixLiftApp {
         };
         if self.cmd_tx.is_none() {
             self.error = Some("The background worker is not available.".to_string());
+            return;
+        }
+
+        // Fail fast before the save dialog when the chosen encoder cannot
+        // handle the output size (or failed its self-test).
+        let out_w = info.width.saturating_mul(self.scale);
+        let out_h = info.height.saturating_mul(self.scale);
+        if let Err(error) = video::resolve_encoder(
+            self.video_encoder,
+            out_w,
+            out_h,
+            self.nvenc_ok.unwrap_or(true),
+            self.hevc_nvenc_ok.unwrap_or(true),
+        ) {
+            self.error = Some(format!("{error:#}"));
             return;
         }
 
@@ -1237,6 +1272,27 @@ impl PixLiftApp {
         segmented(ui, full_w, &[(2, "2×"), (4, "4×")], &mut scale);
         self.scale = scale;
 
+        let is_video = self.video.is_some();
+        let input_size = self
+            .video
+            .as_ref()
+            .map(|info| (info.width, info.height))
+            .or_else(|| {
+                self.original
+                    .as_ref()
+                    .map(|image| (image.width(), image.height()))
+            });
+        if let Some(line) = planned_output_line(
+            input_size,
+            self.scale,
+            is_video,
+            self.video_encoder,
+            self.nvenc_ok,
+            self.hevc_nvenc_ok,
+        ) {
+            ui.label(RichText::new(line).color(TEXT_MUTED).size(11.0));
+        }
+
         ui.add_space(16.0);
 
         // ---- Tile size
@@ -1291,7 +1347,6 @@ impl PixLiftApp {
         self.device = device;
 
         // ---- Video-only settings
-        let is_video = self.video.is_some();
         if is_video {
             ui.add_space(16.0);
             section_title(ui, "ENCODER");
@@ -1304,9 +1359,18 @@ impl PixLiftApp {
                     ui.selectable_value(
                         &mut encoder,
                         VideoEncoder::Auto,
-                        "Auto (NVENC if available)",
+                        "Auto (HEVC over 4096 px)",
                     );
-                    ui.selectable_value(&mut encoder, VideoEncoder::Nvenc, "NVENC (h264_nvenc)");
+                    ui.selectable_value(
+                        &mut encoder,
+                        VideoEncoder::Nvenc,
+                        "H.264 NVENC (h264_nvenc)",
+                    );
+                    ui.selectable_value(
+                        &mut encoder,
+                        VideoEncoder::HevcNvenc,
+                        "HEVC NVENC (hevc_nvenc)",
+                    );
                     ui.selectable_value(&mut encoder, VideoEncoder::X264, "x264 (libx264)");
                 });
             self.video_encoder = encoder;
@@ -1402,7 +1466,29 @@ impl PixLiftApp {
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_max_width((full_w - 16.0).max(60.0));
-                        ui.label(RichText::new(error).color(ERROR_TEXT).size(12.0));
+                        // Cap the banner height so a long FFmpeg error never
+                        // pushes the sidebar controls off-screen.
+                        ScrollArea::vertical()
+                            .id_salt("sidebar_error_scroll")
+                            .max_height(130.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(error.as_str()).color(ERROR_TEXT).size(12.0),
+                                );
+                            });
+                        ui.add_space(4.0);
+                        if ui
+                            .add(
+                                Button::new(RichText::new("Copy Error").color(TEXT).size(11.0))
+                                    .fill(BG_INPUT)
+                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .corner_radius(4.0),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(error.clone());
+                        }
                     });
                 ui.add_space(6.0);
             }
@@ -1826,7 +1912,14 @@ impl eframe::App for PixLiftApp {
                     .fill(BG_SIDEBAR)
                     .inner_margin(Margin::symmetric(16, 16)),
             )
-            .show(ui, |ui| self.sidebar(ui));
+            .show(ui, |ui| {
+                // The sidebar scrolls, so controls and actions stay reachable
+                // on short windows and with long error messages.
+                ScrollArea::vertical()
+                    .id_salt("sidebar_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.sidebar(ui));
+            });
 
         CentralPanel::default()
             .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(0)))
@@ -1984,9 +2077,51 @@ fn pick_media_file() -> Option<PathBuf> {
 fn encoder_choice_label(encoder: VideoEncoder) -> String {
     match encoder {
         VideoEncoder::Auto => "Auto".to_string(),
-        VideoEncoder::Nvenc => "NVENC (h264_nvenc)".to_string(),
+        VideoEncoder::Nvenc => "H.264 NVENC (h264_nvenc)".to_string(),
+        VideoEncoder::HevcNvenc => "HEVC NVENC (hevc_nvenc)".to_string(),
         VideoEncoder::X264 => "x264 (libx264)".to_string(),
     }
+}
+
+fn encoder_short_label(encoder: VideoEncoder) -> &'static str {
+    match encoder {
+        VideoEncoder::Auto => "Auto",
+        VideoEncoder::Nvenc => "H.264 NVENC",
+        VideoEncoder::HevcNvenc => "HEVC NVENC",
+        VideoEncoder::X264 => "x264",
+    }
+}
+
+/// Sidebar line under the Scale selector, for example
+/// `Output: 2880 × 5120 px · Auto → HEVC NVENC`.
+/// The encoder part is only added for video when both NVENC probe results
+/// are known.
+pub fn planned_output_line(
+    input_size: Option<(u32, u32)>,
+    scale: u32,
+    is_video: bool,
+    encoder: VideoEncoder,
+    nvenc_ok: Option<bool>,
+    hevc_nvenc_ok: Option<bool>,
+) -> Option<String> {
+    let (width, height) = input_size?;
+    let out_w = width.saturating_mul(scale);
+    let out_h = height.saturating_mul(scale);
+    let mut line = format!("Output: {out_w} × {out_h} px");
+    if is_video {
+        if let (Some(nvenc_ok), Some(hevc_nvenc_ok)) = (nvenc_ok, hevc_nvenc_ok) {
+            match video::resolve_encoder(encoder, out_w, out_h, nvenc_ok, hevc_nvenc_ok) {
+                Ok(resolved) if encoder == VideoEncoder::Auto => {
+                    line.push_str(&format!(" · Auto → {}", resolved.label()));
+                }
+                Ok(resolved) => line.push_str(&format!(" · {}", resolved.label())),
+                Err(_) => {
+                    line.push_str(&format!(" · {} unavailable", encoder_short_label(encoder)));
+                }
+            }
+        }
+    }
+    Some(line)
 }
 
 /// Small accent pill used for the video encoder badge.
@@ -2333,6 +2468,107 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_millis(0)), "0.00 s");
         assert_eq!(format_elapsed(Duration::from_millis(1420)), "1.42 s");
         assert_eq!(format_elapsed(Duration::from_millis(12500)), "12.50 s");
+    }
+
+    #[test]
+    fn planned_output_line_shows_target_size_and_routed_encoder() {
+        // Landscape video within 4096: Auto picks H.264 NVENC.
+        assert_eq!(
+            planned_output_line(
+                Some((640, 360)),
+                2,
+                true,
+                VideoEncoder::Auto,
+                Some(true),
+                Some(true)
+            )
+            .unwrap(),
+            "Output: 1280 × 720 px · Auto → H.264 NVENC"
+        );
+        // Portrait 720x1280 @ 4x = 2880x5120: Auto routes to HEVC NVENC.
+        assert_eq!(
+            planned_output_line(
+                Some((720, 1280)),
+                4,
+                true,
+                VideoEncoder::Auto,
+                Some(true),
+                Some(true)
+            )
+            .unwrap(),
+            "Output: 2880 × 5120 px · Auto → HEVC NVENC"
+        );
+        // HEVC NVENC unavailable: Auto falls back to x264.
+        assert_eq!(
+            planned_output_line(
+                Some((720, 1280)),
+                4,
+                true,
+                VideoEncoder::Auto,
+                Some(true),
+                Some(false)
+            )
+            .unwrap(),
+            "Output: 2880 × 5120 px · Auto → x264"
+        );
+        // Manual H.264 NVENC over 4096: shown as unavailable.
+        assert_eq!(
+            planned_output_line(
+                Some((720, 1280)),
+                4,
+                true,
+                VideoEncoder::Nvenc,
+                Some(true),
+                Some(true)
+            )
+            .unwrap(),
+            "Output: 2880 × 5120 px · H.264 NVENC unavailable"
+        );
+        // Manual HEVC NVENC and x264 at the same size.
+        assert_eq!(
+            planned_output_line(
+                Some((720, 1280)),
+                4,
+                true,
+                VideoEncoder::HevcNvenc,
+                Some(true),
+                Some(true)
+            )
+            .unwrap(),
+            "Output: 2880 × 5120 px · HEVC NVENC"
+        );
+        assert_eq!(
+            planned_output_line(
+                Some((720, 1280)),
+                4,
+                true,
+                VideoEncoder::X264,
+                Some(true),
+                Some(true)
+            )
+            .unwrap(),
+            "Output: 2880 × 5120 px · x264"
+        );
+        // Image: size only, no encoder part.
+        assert_eq!(
+            planned_output_line(Some((800, 600)), 2, false, VideoEncoder::Auto, None, None)
+                .unwrap(),
+            "Output: 1600 × 1200 px"
+        );
+        // Nothing loaded -> no line.
+        assert_eq!(
+            planned_output_line(None, 4, false, VideoEncoder::Auto, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn encoder_labels_include_hevc_nvenc() {
+        assert_eq!(encoder_choice_label(VideoEncoder::Auto), "Auto");
+        assert_eq!(encoder_choice_label(VideoEncoder::Nvenc), "H.264 NVENC (h264_nvenc)");
+        assert_eq!(encoder_choice_label(VideoEncoder::HevcNvenc), "HEVC NVENC (hevc_nvenc)");
+        assert_eq!(encoder_choice_label(VideoEncoder::X264), "x264 (libx264)");
+        assert_eq!(encoder_short_label(VideoEncoder::HevcNvenc), "HEVC NVENC");
     }
 
     #[test]
