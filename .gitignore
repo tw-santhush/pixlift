@@ -17,6 +17,9 @@ debug/
 *.log
 *.tmp
 
+# Stitch mockup exports (never commit)
+stitch_duplicate_of_retro_pixel_upscaler_ui/
+
 # Test output images
 /test-output/
 /output/

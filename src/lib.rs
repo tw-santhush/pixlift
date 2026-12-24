@@ -1,7 +1,12 @@
+pub mod batch;
+pub mod boot;
+pub mod crt;
 pub mod downloader;
 pub mod gpu;
 pub mod settings;
+pub mod theme;
 pub mod tiling;
 pub mod ui;
 pub mod upscaler;
 pub mod video;
+pub mod wallpaper;

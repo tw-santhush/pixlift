@@ -15,8 +15,11 @@ models.
   MP4/MOV tag.
 - Audio copy or AAC fallback depending on container and codec.
 - Live before/after split slider and video preview-time scrubber.
+- Black & Gold retro-gaming UI theme with toggleable procedural live wallpaper.
 - One-click Model Manager downloads and SHA-256-verifies compact ONNX models.
 - One-click FFmpeg installer downloads and verifies gyan.dev essentials build.
+- Batch Queue reuses one loaded DirectML session for many files and folders.
+- Dual binaries `pixlift.exe` (GUI) and `pixlift-cli.exe` (CLI) with custom icon.
 - Realism controls (`Full AI`, `Clean`, `Natural` blend + subtle grain) to
   avoid waxy, over-processed footage.
 
@@ -33,10 +36,11 @@ micro-texture. For live-action clips, try `2x`, the `dn50` model, and
 | --- | --- |
 | Image `800x525` -> `3200x2100` (4x, FP32, tile 256) | `1.12 s` |
 | Video (`720x1280`, 10 frames, 2x, DirectML, `--release`): FP32 tile 256 baseline | `949.89 ms/frame` (`1.05 fps`) |
-| Video (`720x1280`, 10 frames, 2x, DirectML, `--release`): FP16 Whole Frame | `313.12 ms/frame` (`3.19 fps`) |
+| Video (`720x1280`, 10 frames, 2x, DirectML, `--release`): FP16 Whole Frame | unpack `17.82–18.19 ms`, total `245.75–251.57 ms`, `3.98–4.07 fps` (vs old FP32 tile 256 baseline `949.89 ms` / `1.05 fps`) |
+| Video (`720x1280`, 10 frames, 2x, DirectML, `--release`): `realesr-animevideov3` Whole Frame | unpack `18.13 ms`, total `178.05 ms`, `5.62 fps` |
 | Video (`720x1280`, 240 frames, 4x -> `2880x5120`, FP16, Whole Frame, HEVC NVENC) | `~3.2 fps` in GUI (`~75 s` for a 10 s clip) |
 
-<!-- Add docs/preview.png showing the moon-robot split slider -->
+<!-- Replace with docs/preview.png after capturing new Black & Gold UI -->
 
 ## Quick start
 

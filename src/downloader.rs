@@ -40,7 +40,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         display_name: "Anime v3 FP16 — Fast / 2D & Cartoons",
         size_bytes: 1_253_495,
         purpose: "Fastest preview and animation (~1.2 MB).",
-        url: "https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx",
+        url: "https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model_fp16.onnx",
         sha256: "3e8ba0496441c428408c9b8f1192d956100095f4a978322aa93fcd630ce144c9",
     },
 ];
@@ -130,6 +130,28 @@ pub fn sha256_matches(actual: &str, expected: &str) -> bool {
     actual.eq_ignore_ascii_case(expected)
 }
 
+pub fn is_binary_content_type(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    !(ct.contains("text/html")
+        || ct.contains("text/plain")
+        || ct.contains("application/json")
+        || ct.contains("text/xml")
+        || ct.contains("text/markdown"))
+}
+
+pub fn looks_like_text_payload(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0] == b'<' || bytes[0] == b'{' {
+        return true;
+    }
+    if bytes.len() >= 7 && &bytes[..7] == b"version" {
+        return true;
+    }
+    false
+}
+
 pub fn parse_sha256_text(text: &str) -> Option<String> {
     for token in text.split_whitespace() {
         let candidate = token.trim();
@@ -181,6 +203,19 @@ pub fn download_file(
         return Err(DownloadError::Other(format!("HTTP error: {status}")));
     }
 
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !is_binary_content_type(&content_type) {
+        return Err(DownloadError::Other(format!(
+            "Server returned a text/HTML page instead of a binary file (Content-Type: {})",
+            content_type
+        )));
+    }
+
     let total = resp
         .headers()
         .get("content-length")
@@ -193,6 +228,7 @@ pub fn download_file(
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     let mut downloaded: u64 = 0;
+    let mut first_chunk = true;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -207,6 +243,15 @@ pub fn download_file(
             })?;
         if n == 0 {
             break;
+        }
+        if first_chunk {
+            first_chunk = false;
+            if looks_like_text_payload(&buf[..n]) {
+                let _ = fs::remove_file(part_path);
+                return Err(DownloadError::Other(
+                    "Downloaded file looks like text/HTML/JSON or a Git LFS pointer, not a binary model".to_string(),
+                ));
+            }
         }
         file.write_all(&buf[..n]).map_err(|e| {
             let _ = fs::remove_file(part_path);
@@ -413,5 +458,26 @@ mod tests {
             assert!(names.insert(entry.filename));
         }
         assert_eq!(MODEL_CATALOG.len(), 3);
+        // Anime FP16 must point at the FP16 file, not the full-precision one.
+        let anime = MODEL_CATALOG.iter().find(|e| e.id == "anime-v3").unwrap();
+        assert!(anime.url.ends_with("model_fp16.onnx"));
+        assert_eq!(anime.size_bytes, 1_253_495);
+    }
+
+    #[test]
+    fn binary_content_type_check() {
+        assert!(is_binary_content_type("application/octet-stream"));
+        assert!(is_binary_content_type(""));
+        assert!(!is_binary_content_type("text/html; charset=utf-8"));
+        assert!(!is_binary_content_type("application/json"));
+    }
+
+    #[test]
+    fn text_payload_detection() {
+        assert!(looks_like_text_payload(b"<!DOCTYPE html>"));
+        assert!(looks_like_text_payload(b"{\"error\":true}"));
+        assert!(looks_like_text_payload(b"version https://git-lfs.github.com/spec/v1"));
+        assert!(!looks_like_text_payload(&[0x08, 0x08, 0x12, 0x07]));
+        assert!(!looks_like_text_payload(b""));
     }
 }

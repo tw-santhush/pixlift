@@ -8,6 +8,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct BenchmarkScore {
+    pub output_name: String,
+    pub resolution: String,
+    pub scale: u32,
+    pub elapsed_secs: f32,
+    pub model_short: String,
+}
+
 /// GPU choice persisted by the GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +49,20 @@ pub struct Settings {
     pub crf: u32,
     pub blend_strength: f32,
     pub grain: u32,
+    #[serde(default = "default_true")]
+    pub live_wallpaper: bool,
+    #[serde(default)]
+    pub batch_output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub skip_boot_screen: bool,
+    #[serde(default = "default_true")]
+    pub crt_fx_enabled: bool,
+    #[serde(default)]
+    pub recent_scores: Vec<BenchmarkScore>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -53,6 +76,11 @@ impl Default for Settings {
             crf: 18,
             blend_strength: 1.0,
             grain: 0,
+            live_wallpaper: true,
+            batch_output_dir: None,
+            skip_boot_screen: false,
+            crt_fx_enabled: true,
+            recent_scores: Vec::new(),
         }
     }
 }
@@ -154,6 +182,17 @@ mod tests {
             crf: 20,
             blend_strength: 0.65,
             grain: 4,
+            live_wallpaper: false,
+            batch_output_dir: Some(PathBuf::from("C:/out")),
+            skip_boot_screen: true,
+            crt_fx_enabled: false,
+            recent_scores: vec![BenchmarkScore {
+                output_name: "a.png".to_string(),
+                resolution: "100x100".to_string(),
+                scale: 4,
+                elapsed_secs: 1.0,
+                model_short: "m".to_string(),
+            }],
         };
         let json = original.to_json();
         let parsed = Settings::from_json(&json);
@@ -185,6 +224,43 @@ mod tests {
         assert_eq!(s.crf, 28);
         assert_eq!(s.blend_strength, 1.0);
         assert_eq!(s.grain, 12);
+    }
+
+    #[test]
+    fn v2_json_defaults_phase8_fields() {
+        let json = r#"{
+            "last_model_path": null,
+            "scale": 4,
+            "tile_size": 256,
+            "gpu_choice": "auto",
+            "encoder": "auto",
+            "crf": 18,
+            "blend_strength": 1.0,
+            "grain": 0,
+            "live_wallpaper": true,
+            "batch_output_dir": null
+        }"#;
+        let s = Settings::from_json(json);
+        assert!(!s.skip_boot_screen);
+        assert!(s.crt_fx_enabled);
+        assert!(s.recent_scores.is_empty());
+    }
+
+    #[test]
+    fn v1_json_defaults_new_fields() {
+        let json = r#"{
+            "last_model_path": null,
+            "scale": 4,
+            "tile_size": 256,
+            "gpu_choice": "auto",
+            "encoder": "auto",
+            "crf": 18,
+            "blend_strength": 1.0,
+            "grain": 0
+        }"#;
+        let s = Settings::from_json(json);
+        assert!(s.live_wallpaper);
+        assert!(s.batch_output_dir.is_none());
     }
 
     #[test]

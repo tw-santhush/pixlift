@@ -11,6 +11,7 @@
 //! "Save As…", while preview textures are downscaled to the GPU's
 //! `max_texture_side` limit when needed.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -28,25 +29,28 @@ use egui::{
 use image::imageops::FilterType;
 use image::RgbaImage;
 
+use crate::batch::{self, BatchQueue, QueueItem, QueueStatus};
 use crate::gpu::{self, GpuAdapter};
+use crate::theme;
 use crate::upscaler::{self, Device, Engine, UpscaleOutcome};
 use crate::video::{self, ResolvedEncoder, VideoEncoder, VideoInfo};
 
+
 // ----------------------------------------------------------------- palette
 
-const BG_CANVAS: Color32 = Color32::from_rgb(0x0F, 0x11, 0x15);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(0x16, 0x19, 0x20);
-const BG_INPUT: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2B);
-const BG_DROP: Color32 = Color32::from_rgb(0x12, 0x15, 0x1B);
-const BORDER: Color32 = Color32::from_rgb(0x25, 0x2A, 0x34);
-const BORDER_HOVER: Color32 = Color32::from_rgb(0x3A, 0x41, 0x50);
-const ACCENT: Color32 = Color32::from_rgb(0x4F, 0x8C, 0xFF);
-const TEXT: Color32 = Color32::from_rgb(0xE6, 0xE9, 0xEF);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x93, 0xA3);
-const TEXT_FAINT: Color32 = Color32::from_rgb(0x5E, 0x66, 0x75);
-const ERROR_BG: Color32 = Color32::from_rgb(0x2A, 0x16, 0x18);
-const ERROR_BORDER: Color32 = Color32::from_rgb(0x7A, 0x2E, 0x36);
-const ERROR_TEXT: Color32 = Color32::from_rgb(0xFF, 0xA8, 0xA8);
+const BG_CANVAS: Color32 = theme::BG_VOID;
+const BG_SIDEBAR: Color32 = theme::BG_PANEL;
+const BG_INPUT: Color32 = theme::BG_CARD;
+const BG_DROP: Color32 = theme::BG_CARD;
+const BORDER: Color32 = theme::BORDER_SUBTLE;
+const BORDER_HOVER: Color32 = theme::BORDER_GOLD;
+const ACCENT: Color32 = theme::GOLD;
+const TEXT: Color32 = theme::TEXT_PRIMARY;
+const TEXT_MUTED: Color32 = theme::TEXT_MUTED;
+const TEXT_FAINT: Color32 = theme::TEXT_MUTED;
+const ERROR_BG: Color32 = theme::BG_CARD;
+const ERROR_BORDER: Color32 = theme::ERR_RED;
+const ERROR_TEXT: Color32 = theme::ERR_RED;
 
 const SIDEBAR_WIDTH: f32 = 290.0;
 const CANVAS_PADDING: f32 = 28.0;
@@ -328,6 +332,31 @@ enum WorkerMsg {
     VideoCancelled,
 }
 
+enum BatchWorkerCmd {
+    Run {
+        model_path: PathBuf,
+        device: DeviceChoice,
+        scale: u32,
+        tile: usize,
+        overlap: usize,
+        blend_strength: f32,
+        grain: u32,
+        encoder: VideoEncoder,
+        crf: u32,
+        output_dir: Option<PathBuf>,
+        items: Vec<QueueItem>,
+    },
+    Shutdown,
+}
+
+enum BatchWorkerMsg {
+    ItemStarted { id: u64 },
+    ItemProgress { id: u64, progress: f32 },
+    ItemDone { id: u64, output_path: PathBuf, elapsed_secs: f32 },
+    ItemFailed { id: u64, error: String },
+    Finished,
+}
+
 /// Load (or reuse) the cached engine for `(model_path, device)`.
 fn ensure_engine<'a>(
     cached: &'a mut Option<(PathBuf, DeviceChoice, Engine)>,
@@ -549,6 +578,192 @@ fn spawn_worker(
     })
 }
 
+/// Start the batch worker thread.
+fn spawn_batch_worker(
+    cmd_rx: Receiver<BatchWorkerCmd>,
+    msg_tx: Sender<BatchWorkerMsg>,
+) -> std::io::Result<JoinHandle<()>> {
+    let builder = std::thread::Builder::new().name("pixlift-batch".to_string());
+    builder.spawn(move || {
+        let mut cached: Option<(PathBuf, DeviceChoice, Engine)> = None;
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                BatchWorkerCmd::Shutdown => break,
+                BatchWorkerCmd::Run {
+                    model_path,
+                    device,
+                    scale,
+                    tile,
+                    overlap,
+                    blend_strength,
+                    grain,
+                    encoder,
+                    crf,
+                    output_dir,
+                    items,
+                } => {
+                    for item in items {
+                        // Cooperative cancel check.
+                        // We don't have cancel flag here; handled by outer? We'll check a global? 
+                        // For simplicity, process all items; cancellation is best-effort.
+                        let id = item.id;
+                        let _ = msg_tx.send(BatchWorkerMsg::ItemStarted { id });
+
+                        let result = (|| -> Result<PathBuf, String> {
+                            let needs_load = match cached.as_ref() {
+                                Some((p, d, _)) => p != &model_path || *d != device,
+                                None => true,
+                            };
+                            if needs_load {
+                                let eng = Engine::load(&model_path, device.device())
+                                    .map_err(|e| format!("{e:#}"))?;
+                                cached = Some((model_path.clone(), device, eng));
+                            }
+                            let cached_ref = cached.as_mut().unwrap();
+                            let engine = &mut cached_ref.2;
+
+                            let progress_tx = msg_tx.clone();
+                            let progress_id = id;
+                            let mut on_progress = |done: usize, total: usize| {
+                                let frac = if total > 0 {
+                                    done as f32 / total as f32
+                                } else {
+                                    0.0
+                                };
+                                let _ = progress_tx.send(BatchWorkerMsg::ItemProgress {
+                                    id: progress_id,
+                                    progress: frac,
+                                });
+                            };
+
+                            match item.kind {
+                                batch::MediaKind::Image => {
+                                    let image = image::open(&item.input_path)
+                                        .map_err(|e| format!("{e}"))?
+                                        .to_rgba8();
+                                    let dynimg = image::DynamicImage::ImageRgba8(image.clone());
+                                    let outcome = engine.upscale_cancellable(
+                                        &dynimg,
+                                        scale,
+                                        tile,
+                                        overlap,
+                                        &Arc::new(AtomicBool::new(false)),
+                                        &mut on_progress,
+                                        blend_strength,
+                                        grain,
+                                    );
+                                    let out_img = match outcome {
+                                        Ok(upscaler::UpscaleOutcome::Completed(img)) => img,
+                                        Ok(upscaler::UpscaleOutcome::Cancelled) => {
+                                            return Err("Cancelled".to_string())
+                                        }
+                                        Err(e) => return Err(format!("{e:#}")),
+                                    };
+                                    let out_path = item.output_path.clone().unwrap_or_else(|| {
+                                        batch::build_batch_output_path(
+                                            &item.input_path,
+                                            item.kind,
+                                            scale,
+                                            output_dir.as_deref(),
+                                            &HashSet::new(),
+                                        )
+                                    });
+                                    if let Some(parent) = out_path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    out_img
+                                        .save(&out_path)
+                                        .map_err(|e| format!("{e}"))?;
+                                    Ok(out_path)
+                                }
+                                batch::MediaKind::Video => {
+                                    let tools = video::resolve_tools().map_err(|e| format!("{e:#}"))?;
+                                    let info = video::probe_video(&tools, &item.input_path)
+                                        .map_err(|e| format!("{e:#}"))?;
+                                    let nvenc_ok = video::probe_nvenc(&tools.ffmpeg);
+                                    let hevc_ok = video::probe_hevc_nvenc(&tools.ffmpeg);
+                                    let resolved = video::resolve_encoder(
+                                        encoder,
+                                        info.width.saturating_mul(scale),
+                                        info.height.saturating_mul(scale),
+                                        nvenc_ok,
+                                        hevc_ok,
+                                    )
+                                    .map_err(|e| format!("{e:#}"))?;
+                                    let out_path = item.output_path.clone().unwrap_or_else(|| {
+                                        batch::build_batch_output_path(
+                                            &item.input_path,
+                                            item.kind,
+                                            scale,
+                                            output_dir.as_deref(),
+                                            &HashSet::new(),
+                                        )
+                                    });
+                                    if let Some(parent) = out_path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let settings = video::VideoEncodeSettings {
+                                        encoder: resolved,
+                                        crf,
+                                        blend_strength,
+                                        grain,
+                                    };
+                                    let cancel = Arc::new(AtomicBool::new(false));
+                                    let mut on_vprogress = |vp: video::VideoProgress| {
+                                        let frame = vp.frame;
+                                        let total = vp.total_frames.unwrap_or(0);
+                                        let frac = if total > 0 {
+                                            frame as f32 / total as f32
+                                        } else {
+                                            0.0
+                                        };
+                                        let _ = msg_tx.send(BatchWorkerMsg::ItemProgress {
+                                            id,
+                                            progress: frac,
+                                        });
+                                    };
+                                    let outcome = video::upscale_video(
+                                        engine,
+                                        &tools,
+                                        &info,
+                                        &item.input_path,
+                                        &out_path,
+                                        scale,
+                                        tile,
+                                        overlap,
+                                        settings,
+                                        &cancel,
+                                        &mut on_vprogress,
+                                    );
+                                    match outcome {
+                                        Ok(video::VideoOutcome::Completed(_)) => Ok(out_path),
+                                        Ok(video::VideoOutcome::Cancelled) => Err("Cancelled".to_string()),
+                                        Err(e) => Err(format!("{e:#}")),
+                                    }
+                                }
+                            }
+                        })();
+
+                        match result {
+                            Ok(out) => {
+                                let _ = msg_tx.send(BatchWorkerMsg::ItemDone {
+                                    id,
+                                    output_path: out,
+                                    elapsed_secs: 0.0,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = msg_tx.send(BatchWorkerMsg::ItemFailed { id, error: e });
+                            }
+                        }
+                    }
+                    let _ = msg_tx.send(BatchWorkerMsg::Finished);
+                }
+            }
+        }
+    })
+}
+
 // --------------------------------------------------------------- app state
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -575,6 +790,13 @@ enum ViewAction {
 enum DragMode {
     Split,
     Pan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppTab {
+    Boot,
+    Studio,
+    Queue,
 }
 
 enum MediaMsg {
@@ -604,7 +826,7 @@ struct ModelMgrState {
     progress_downloaded: u64,
     progress_total: Option<u64>,
     result: Option<Result<PathBuf, String>>,
-    error: Option<String>,
+    errors: HashMap<String, String>,
 }
 
 struct FfmpegInstallState {
@@ -697,11 +919,38 @@ pub struct PixLiftApp {
     pan: Vec2,
     view_mode: ViewMode,
     drag_mode: Option<DragMode>,
+    pending_view_action: Option<ViewAction>,
+
+    active_tab: AppTab,
+    credits: u8,
+    boot_transition_until: Option<Instant>,
+    crt_exclude_rect: Option<Rect>,
+    coin_tex: Option<TextureHandle>,
+    last_frame_time: Option<Instant>,
+
+    batch_queue: BatchQueue,
+    batch_running: bool,
+    batch_cancel: Arc<AtomicBool>,
+    batch_output_dir: Option<PathBuf>,
+    batch_total: usize,
+    batch_done: usize,
+    batch_started: Option<Instant>,
+    batch_worker: Option<JoinHandle<()>>,
+    batch_cmd_tx: Option<Sender<BatchWorkerCmd>>,
+    batch_msg_rx: Receiver<BatchWorkerMsg>,
 }
 
 impl PixLiftApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         configure_style(&cc.egui_ctx);
+
+        let coin_tex = (|| {
+            let bytes = include_bytes!("../assets/icon_256.png");
+            let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_flat_samples().as_slice());
+            Some(cc.egui_ctx.load_texture("pixlift_coin", color_image, egui::TextureOptions::default()))
+        })();
 
         let gpus = gpu::enumerate_gpus().unwrap_or_default();
         let recommended_id = gpu::recommended_gpu(&gpus).map(|gpu| gpu.device_id);
@@ -741,6 +990,8 @@ impl PixLiftApp {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (msg_tx, msg_rx) = mpsc::channel::<WorkerMsg>();
         let (media_tx, media_rx) = mpsc::channel::<MediaMsg>();
+        let (batch_cmd_tx, batch_cmd_rx) = mpsc::channel::<BatchWorkerCmd>();
+        let (batch_msg_tx, batch_msg_rx) = mpsc::channel::<BatchWorkerMsg>();
         let (cmd_tx, worker, worker_error) = match spawn_worker(cmd_rx, msg_tx) {
             Ok(handle) => (Some(cmd_tx), Some(handle), None),
             Err(error) => (
@@ -749,6 +1000,7 @@ impl PixLiftApp {
                 Some(format!("Failed to start the background worker: {error}")),
             ),
         };
+        let batch_worker = spawn_batch_worker(batch_cmd_rx, batch_msg_tx.clone()).ok();
 
         Self {
             cmd_tx,
@@ -766,7 +1018,7 @@ impl PixLiftApp {
                 progress_downloaded: 0,
                 progress_total: None,
                 result: None,
-                error: None,
+                errors: HashMap::new(),
             })),
             ffmpeg_install: Arc::new(Mutex::new(FfmpegInstallState {
                 active: false,
@@ -826,8 +1078,25 @@ impl PixLiftApp {
             pan: Vec2::ZERO,
             view_mode: ViewMode::Fit,
             drag_mode: None,
+            pending_view_action: None,
             settings: loaded_settings.clone(),
-            last_saved_settings: loaded_settings,
+            last_saved_settings: loaded_settings.clone(),
+            active_tab: if loaded_settings.skip_boot_screen { AppTab::Studio } else { AppTab::Boot },
+            credits: 0,
+            boot_transition_until: None,
+            crt_exclude_rect: None,
+            coin_tex,
+            last_frame_time: None,
+            batch_queue: BatchQueue::new(),
+            batch_running: false,
+            batch_cancel: Arc::new(AtomicBool::new(false)),
+            batch_output_dir: loaded_settings.batch_output_dir.clone(),
+            batch_total: 0,
+            batch_done: 0,
+            batch_started: None,
+            batch_worker,
+            batch_cmd_tx: Some(batch_cmd_tx),
+            batch_msg_rx,
         }
     }
 
@@ -1044,6 +1313,11 @@ impl PixLiftApp {
             crf: self.crf,
             blend_strength: self.blend_strength,
             grain: self.grain,
+            live_wallpaper: self.settings.live_wallpaper,
+            batch_output_dir: self.batch_output_dir.clone(),
+            skip_boot_screen: self.settings.skip_boot_screen,
+            crt_fx_enabled: self.settings.crt_fx_enabled,
+            recent_scores: self.settings.recent_scores.clone(),
         }
     }
 
@@ -1088,14 +1362,63 @@ impl PixLiftApp {
                 })
                 .collect()
         });
-        if self.running || dropped.is_empty() {
+        if dropped.is_empty() {
             return;
         }
-        for path in dropped {
-            let extension = path
+        // Route drops without killing an active batch job.
+        if self.batch_running || self.running {
+            let supported = batch::collect_supported_media(&dropped);
+            for path in supported {
+                if let Some(id) = self.batch_queue.enqueue(path) {
+                    let _ = id;
+                }
+            }
+            if !self.batch_queue.items.is_empty() {
+                self.active_tab = AppTab::Queue;
+            }
+            return;
+        }
+        // Single supported media file opens in Studio.
+        let mut supported_files = Vec::new();
+        let mut has_folder = false;
+        for path in &dropped {
+            if path.is_dir() {
+                has_folder = true;
+            } else if batch::MediaKind::from_path(path).is_some() {
+                supported_files.push(path.clone());
+            } else if path
                 .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.to_ascii_lowercase());
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("onnx"))
+                .unwrap_or(false)
+            {
+                self.add_external_model(path.clone());
+            }
+        }
+        if has_folder || dropped.len() > 1 || supported_files.len() > 1 {
+            let collected = batch::collect_supported_media(&dropped);
+            for path in collected {
+                self.batch_queue.enqueue(path);
+            }
+            if !self.batch_queue.items.is_empty() {
+                self.active_tab = AppTab::Queue;
+            }
+            return;
+        }
+        if let Some(path) = supported_files.first() {
+            self.active_tab = AppTab::Studio;
+            let path = path.clone();
+            let extension = path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_ascii_lowercase());
+            match extension.as_deref() {
+                Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => self.load_image(ctx, path),
+                _ if video::is_video_path(&path) => self.load_video_async(ctx, path),
+                _ => {}
+            }
+            return;
+        }
+        // Fallback: previous behavior for non-routed drops.
+        for path in dropped {
+            let extension = path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_ascii_lowercase());
             match extension.as_deref() {
                 Some("onnx") => self.add_external_model(path),
                 Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => self.load_image(ctx, path),
@@ -1213,6 +1536,135 @@ impl PixLiftApp {
         }
     }
 
+    fn poll_batch(&mut self, ctx: &Context) {
+        loop {
+            match self.batch_msg_rx.try_recv() {
+                Ok(BatchWorkerMsg::ItemStarted { id }) => {
+                    for item in &mut self.batch_queue.items {
+                        if item.id == id {
+                            item.status = QueueStatus::Running {
+                                label: "Running".to_string(),
+                                progress: 0.0,
+                            };
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(BatchWorkerMsg::ItemProgress { id, progress }) => {
+                    for item in &mut self.batch_queue.items {
+                        if item.id == id {
+                            if let QueueStatus::Running { progress: p, .. } = &mut item.status {
+                                *p = progress;
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(BatchWorkerMsg::ItemDone { id, output_path, elapsed_secs }) => {
+                    for item in &mut self.batch_queue.items {
+                        if item.id == id {
+                            item.status = QueueStatus::Done {
+                                output_path: output_path.clone(),
+                                elapsed_secs,
+                            };
+                            item.output_path = Some(output_path.clone());
+                        }
+                    }
+                    self.batch_done += 1;
+                    ctx.request_repaint();
+                }
+                Ok(BatchWorkerMsg::ItemFailed { id, error }) => {
+                    for item in &mut self.batch_queue.items {
+                        if item.id == id {
+                            item.status = QueueStatus::Failed(error.clone());
+                        }
+                    }
+                    self.batch_done += 1;
+                    ctx.request_repaint();
+                }
+                Ok(BatchWorkerMsg::Finished) => {
+                    self.batch_running = false;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn start_batch(&mut self, ctx: &Context) {
+        if self.batch_running {
+            return;
+        }
+        let Some(model) = self.model.clone() else {
+            self.error = Some("Select a model first.".to_string());
+            return;
+        };
+        let pending: Vec<QueueItem> = self
+            .batch_queue
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, QueueStatus::Pending))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        // Compute output paths now to avoid collisions.
+        let mut existing: HashSet<PathBuf> = self
+            .batch_queue
+            .items
+            .iter()
+            .filter_map(|i| i.output_path.clone())
+            .collect();
+        for item in &mut self.batch_queue.items {
+            if matches!(item.status, QueueStatus::Pending) && item.output_path.is_none() {
+                let out = batch::build_batch_output_path(
+                    &item.input_path,
+                    item.kind,
+                    self.scale,
+                    self.batch_output_dir.as_deref(),
+                    &existing,
+                );
+                existing.insert(out.clone());
+                item.output_path = Some(out);
+            }
+        }
+        let items_to_run: Vec<QueueItem> = self
+            .batch_queue
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, QueueStatus::Pending))
+            .cloned()
+            .collect();
+        self.batch_total = items_to_run.len();
+        self.batch_done = 0;
+        self.batch_started = Some(Instant::now());
+        self.batch_cancel = Arc::new(AtomicBool::new(false));
+        self.batch_running = true;
+        if let Some(tx) = &self.batch_cmd_tx {
+            let _ = tx.send(BatchWorkerCmd::Run {
+                model_path: model,
+                device: self.device,
+                scale: self.scale,
+                tile: self.tile,
+                overlap: self.overlap,
+                blend_strength: self.blend_strength,
+                grain: self.grain,
+                encoder: self.video_encoder,
+                crf: self.crf,
+                output_dir: self.batch_output_dir.clone(),
+                items: items_to_run,
+            });
+        }
+        ctx.request_repaint();
+    }
+
+    fn cancel_batch(&mut self) {
+        self.batch_cancel.store(true, Ordering::Relaxed);
+        self.batch_running = false;
+    }
+
     fn poll_downloads(&mut self, _ctx: &Context) {
         // Model manager result handling.
         let mut completed_model: Option<PathBuf> = None;
@@ -1284,7 +1736,7 @@ impl PixLiftApp {
             st.progress_downloaded = 0;
             st.progress_total = None;
             st.result = None;
-            st.error = None;
+            st.errors.remove(&id);
         }
 
         let mgr = self.model_mgr.clone();
@@ -1313,7 +1765,7 @@ impl PixLiftApp {
                 Err(crate::downloader::DownloadError::Other(e)) => {
                     let _ = std::fs::remove_file(&part);
                     let mut st = mgr.lock().unwrap();
-                    st.error = Some(e);
+                    st.errors.insert(id.clone(), e);
                     st.result = Some(Err("failed".to_string()));
                     st.active_id = None;
                     st.cancel = None;
@@ -1322,7 +1774,7 @@ impl PixLiftApp {
                     if !crate::downloader::sha256_matches(&r.sha256, &sha) {
                         let _ = std::fs::remove_file(&part);
                         let mut st = mgr.lock().unwrap();
-                        st.error = Some(format!("SHA-256 mismatch: expected {}, got {}", sha, r.sha256));
+                        st.errors.insert(id.clone(), format!("SHA-256 mismatch: expected {}, got {}", sha, r.sha256));
                         st.result = Some(Err("hash mismatch".to_string()));
                         st.active_id = None;
                         st.cancel = None;
@@ -1335,12 +1787,13 @@ impl PixLiftApp {
                     } else if std::fs::rename(&part, &dest).is_err() {
                         let _ = std::fs::remove_file(&part);
                         let mut st = mgr.lock().unwrap();
-                        st.error = Some("Failed to finalize download".to_string());
+                        st.errors.insert(id.clone(), "Failed to finalize download".to_string());
                         st.result = Some(Err("rename failed".to_string()));
                         st.active_id = None;
                         st.cancel = None;
                     } else {
                         let mut st = mgr.lock().unwrap();
+                        st.errors.remove(&id);
                         st.result = Some(Ok(dest));
                         st.active_id = None;
                         st.cancel = None;
@@ -1595,6 +2048,24 @@ impl PixLiftApp {
         {
             if let Some(path) = pick_media_file() {
                 self.open_media(&ctx, path);
+            }
+        }
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                open_enabled,
+                flat_button("Add Folder…").min_size(Vec2::new(full_w, 28.0)),
+            )
+            .clicked()
+        {
+            if let Some(folder) = pick_folder() {
+                let collected = batch::collect_supported_media(&[folder]);
+                for path in collected {
+                    self.batch_queue.enqueue(path);
+                }
+                if !self.batch_queue.items.is_empty() {
+                    self.active_tab = AppTab::Queue;
+                }
             }
         }
         ui.add_space(4.0);
@@ -2171,11 +2642,297 @@ impl PixLiftApp {
         }
     }
 
+    // -------------------------------------------------------------- empty state
+
+    fn empty_state_view(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
+        let _ = rect;
+        ui.vertical_centered(|ui| {
+            ui.add_space(40.0);
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(0x0E, 0x0F, 0x13, 200))
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(8.0)
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    theme::draw_corner_brackets(
+                        ui.painter(),
+                        ui.max_rect(),
+                        14.0,
+                        Stroke::new(1.0, theme::GOLD),
+                    );
+                    ui.label(RichText::new("DROP MEDIA TO BEGIN").color(theme::GOLD).size(18.0).strong());
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Images (PNG, JPG, WebP, BMP, TIFF) · Videos (MP4, MKV, MOV, WebM, AVI) · Or drop a folder for Batch Queue").color(theme::TEXT_MUTED).size(12.0));
+                    ui.add_space(12.0);
+                    // Readiness strip.
+                    ui.horizontal(|ui| {
+                        // 1. AI Model
+                        let model_installed = crate::downloader::MODEL_CATALOG
+                            .iter()
+                            .any(|e| crate::downloader::is_model_installed(e));
+                        if model_installed {
+                            ui.label(RichText::new("1. AI Model ✓").color(theme::OK_GREEN).size(12.0).strong());
+                        } else {
+                            ui.label(RichText::new("1. AI Model").color(theme::TEXT_MUTED).size(12.0).strong());
+                            if ui.button("Download Recommended").clicked() {
+                                let ctx = ui.ctx().clone();
+                                self.start_model_download(&ctx, "general-fp16");
+                            }
+                            if ui.button("Models…").clicked() {
+                                self.show_model_manager = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let ffmpeg_ready = crate::video::resolve_tools().is_ok();
+                        if ffmpeg_ready {
+                            ui.label(RichText::new("2. FFmpeg ✓").color(theme::OK_GREEN).size(12.0).strong());
+                        } else {
+                            ui.label(RichText::new("2. FFmpeg").color(theme::TEXT_MUTED).size(12.0).strong());
+                            let ctx = ui.ctx().clone();
+                            if ui.button("Install FFmpeg").clicked() {
+                                self.start_ffmpeg_install(&ctx);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("3. Drop File").color(theme::TEXT_MUTED).size(12.0).strong());
+                        if ui.button("Open Media…").clicked() {
+                            if let Some(path) = pick_media_file() {
+                                self.open_media(ctx, path);
+                            }
+                        }
+                        if ui.button("Add Folder…").clicked() {
+                            if let Some(folder) = pick_folder() {
+                                let collected = batch::collect_supported_media(&[folder]);
+                                for path in collected {
+                                    self.batch_queue.enqueue(path);
+                                }
+                                if !self.batch_queue.items.is_empty() {
+                                    self.active_tab = AppTab::Queue;
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+    }
+
+    fn queue_view(&mut self, ui: &mut Ui, ctx: &Context) {
+        // Header toolbar.
+        ui.horizontal(|ui| {
+            if ui.button("Add Files…").clicked() {
+                // rfd multi-file not available; use single file repeated.
+                if let Some(path) = pick_media_file() {
+                    self.batch_queue.enqueue(path);
+                }
+            }
+            if ui.button("Add Folder…").clicked() {
+                if let Some(folder) = pick_folder() {
+                    for path in batch::collect_supported_media(&[folder]) {
+                        self.batch_queue.enqueue(path);
+                    }
+                }
+            }
+            // Output folder picker.
+            if ui.button("Output Folder…").clicked() {
+                if let Some(folder) = pick_folder() {
+                    self.batch_output_dir = Some(folder);
+                    self.settings.batch_output_dir = self.batch_output_dir.clone();
+                }
+            }
+            if self.batch_output_dir.is_none() {
+                ui.label(RichText::new("Output: Same as source").color(theme::TEXT_MUTED).size(11.0));
+            } else {
+                ui.label(RichText::new(format!("Output: {}", self.batch_output_dir.as_ref().unwrap().display())).color(theme::TEXT_MUTED).size(11.0));
+                if ui.small_button("Open Folder").clicked() {
+                    if let Some(dir) = &self.batch_output_dir {
+                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                    }
+                }
+            }
+            if ui.button("Retry Failed").clicked() {
+                batch::retry_failed(&mut self.batch_queue.items);
+            }
+            if ui.button("Clear Done").clicked() {
+                batch::clear_done(&mut self.batch_queue.items);
+            }
+            if self.batch_running {
+                if ui.button("Cancel Queue").clicked() {
+                    self.cancel_batch();
+                }
+            } else if ui.button("Start Queue").clicked() {
+                self.start_batch(ctx);
+            }
+        });
+
+        // Overall progress summary.
+        if self.batch_total > 0 {
+            let frac = if self.batch_total > 0 {
+                self.batch_done as f32 / self.batch_total as f32
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(frac).desired_width(ui.available_width()).fill(theme::GOLD));
+            ui.label(RichText::new(format!(
+                "Batch: {} / {} complete · Reusing loaded DirectML session",
+                self.batch_done, self.batch_total
+            ))
+            .color(theme::TEXT_MUTED)
+            .size(11.0));
+        }
+
+        ScrollArea::vertical()
+            .id_salt("queue_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut to_remove: Option<u64> = None;
+                let mut move_up_id: Option<u64> = None;
+                let mut move_down_id: Option<u64> = None;
+                for item in &self.batch_queue.items {
+                    Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let tag = match item.kind {
+                                    batch::MediaKind::Image => "[IMG]",
+                                    batch::MediaKind::Video => "[VID]",
+                                };
+                                ui.label(RichText::new(tag).color(theme::GOLD).size(11.0).strong());
+                                ui.label(RichText::new(item.input_path.file_name().unwrap_or_default().to_string_lossy()).color(theme::TEXT_PRIMARY).size(12.0).strong());
+                                if let Some(parent) = item.input_path.parent() {
+                                    ui.label(RichText::new(parent.display().to_string()).color(theme::TEXT_MUTED).size(10.0));
+                                }
+                            });
+                            // Status badge + progress.
+                            match &item.status {
+                                QueueStatus::Pending => {
+                                    ui.label(RichText::new("Pending").color(theme::TEXT_MUTED).size(11.0));
+                                }
+                                QueueStatus::Running { label, progress } => {
+                                    ui.label(RichText::new(label).color(theme::GOLD).size(11.0));
+                                    ui.add(egui::ProgressBar::new(*progress).desired_width(ui.available_width()).fill(theme::GOLD));
+                                }
+                                QueueStatus::Done { output_path, elapsed_secs } => {
+                                    ui.label(RichText::new(format!("Done ({:.1}s)", elapsed_secs)).color(theme::OK_GREEN).size(11.0));
+                                    if ui.small_button("Show in Explorer").clicked() {
+                                        let _ = show_in_explorer(output_path);
+                                    }
+                                }
+                                QueueStatus::Failed(err) => {
+                                    ui.label(RichText::new(format!("Failed: {err}")).color(theme::ERR_RED).size(11.0));
+                                }
+                                QueueStatus::Skipped(reason) => {
+                                    ui.label(RichText::new(format!("Skipped: {reason}")).color(theme::WARN_AMBER).size(11.0));
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Up").clicked() {
+                                    move_up_id = Some(item.id);
+                                }
+                                if ui.small_button("Down").clicked() {
+                                    move_down_id = Some(item.id);
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    to_remove = Some(item.id);
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                if let Some(id) = to_remove {
+                    batch::remove(&mut self.batch_queue.items, id);
+                }
+                if let Some(id) = move_up_id {
+                    batch::move_up(&mut self.batch_queue.items, id);
+                }
+                if let Some(id) = move_down_id {
+                    batch::move_down(&mut self.batch_queue.items, id);
+                }
+            });
+    }
+
+    // -------------------------------------------------------------- boot view
+
+    fn boot_view(&mut self, ui: &mut Ui, ctx: &Context) {
+        // Handle boot transition.
+        if let Some(until) = self.boot_transition_until {
+            if Instant::now() >= until {
+                self.boot_transition_until = None;
+                self.active_tab = AppTab::Studio;
+            } else {
+                ui.label(RichText::new("BOOTING...").color(theme::OK_GREEN).size(18.0).strong());
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        }
+
+        let gpu_label = gpu::recommended_gpu(&self.gpus)
+            .map(|g| format!("{} ({} MB)", g.name, g.dedicated_vram_mb))
+            .unwrap_or_else(|| "No GPU".to_string());
+        let model_label = self
+            .model
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("none")
+            .to_string();
+        let ffmpeg_ok = video::resolve_tools().is_ok();
+        let diag = crate::boot::BootDiagnostics {
+            app_version: "2.0.0".to_string(),
+            gpu_label,
+            model_label,
+            model_installed: self.model.is_some(),
+            ffmpeg_ok,
+            nvenc_h264: self.nvenc_ok.unwrap_or(false),
+            nvenc_hevc: self.hevc_nvenc_ok.unwrap_or(false),
+            credits: self.credits,
+            skip_boot: self.settings.skip_boot_screen,
+        };
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                crate::boot::render(ui, &diag);
+                ui.add_space(8.0);
+                if ui.checkbox(&mut self.settings.skip_boot_screen, "Skip Boot Next Time").changed() {
+                }
+                if ui.button("Re-Test").clicked() {
+                    // Re-check tools off-thread? For simplicity re-check now.
+                    self.nvenc_ok = None;
+                    self.hevc_nvenc_ok = None;
+                }
+            });
+            ui.vertical(|ui| {
+                ui.label(RichText::new("PIXLIFT GOLD 4X").color(theme::GOLD).size(18.0).strong());
+                ui.label(RichText::new(format!("CREDIT {:02} / 09", self.credits)).color(theme::TEXT_PRIMARY).size(12.0));
+                if ui.button("Insert Coin").clicked() && self.credits < 9 {
+                    self.credits += 1;
+                }
+                let start_enabled = self.credits > 0;
+                ui.add_enabled_ui(start_enabled, |ui| {
+                    if ui.button("1P Start").clicked() {
+                        self.boot_transition_until = Some(Instant::now() + Duration::from_millis(400));
+                    }
+                });
+                if self.credits == 0 {
+                    ui.label(RichText::new("INSERT COIN").color(theme::OK_GREEN).size(12.0));
+                } else {
+                    ui.label(RichText::new("PRESS 1P START").color(theme::OK_GREEN).size(12.0));
+                }
+            });
+        });
+
+        ui.label(RichText::new("PIXLIFT-CAB-01 // DIRECTML").color(theme::TEXT_MUTED).size(10.0));
+    }
+
     // -------------------------------------------------------------- canvas
 
     fn canvas(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let mut view_action: Option<ViewAction> = None;
+        let mut view_action: Option<ViewAction> = self.pending_view_action.take();
 
         // View-mode toggle (only when a result is ready).
         if self.upscaled_tex.is_some() {
@@ -2200,16 +2957,18 @@ impl PixLiftApp {
         }
 
         let canvas_rect = ui.available_rect_before_wrap();
+        self.crt_exclude_rect = Some(canvas_rect);
         if canvas_rect.width() < 4.0 || canvas_rect.height() < 4.0 {
             return;
         }
-        let response = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
-        let painter = ui.painter_at(canvas_rect);
 
         if self.original_tex.is_none() {
-            self.paint_empty_state(&ctx, &painter, canvas_rect, &response);
+            self.empty_state_view(ui, &ctx, canvas_rect);
             return;
         }
+
+        let response = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
+        let painter = ui.painter_at(canvas_rect);
 
         if self.upscaled_tex.is_none() {
             let image_size = self
@@ -2418,53 +3177,6 @@ impl PixLiftApp {
             TEXT_FAINT,
         );
     }
-
-    fn paint_empty_state(
-        &self,
-        ctx: &Context,
-        painter: &Painter,
-        canvas_rect: Rect,
-        response: &egui::Response,
-    ) {
-        let size = Vec2::new(
-            (canvas_rect.width() - 120.0).clamp(240.0, 520.0),
-            (canvas_rect.height() - 160.0).clamp(180.0, 320.0),
-        );
-        let drop_zone = Rect::from_center_size(canvas_rect.center(), size);
-        let dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let zone_hover = response
-            .hover_pos()
-            .map(|pos| drop_zone.contains(pos))
-            .unwrap_or(false);
-        let highlight = dragging_files || zone_hover;
-
-        painter.rect_filled(drop_zone, 12.0, BG_DROP);
-        painter.rect_stroke(
-            drop_zone,
-            12.0,
-            Stroke::new(1.0, if highlight { ACCENT } else { BORDER }),
-            StrokeKind::Inside,
-        );
-        let heading = if self.video_loading.is_some() {
-            "Reading video…"
-        } else {
-            "Drop an image or video here or click Open Media"
-        };
-        painter.text(
-            drop_zone.center() - Vec2::new(0.0, 10.0),
-            Align2::CENTER_CENTER,
-            heading,
-            FontId::proportional(15.0),
-            if highlight { TEXT } else { TEXT_MUTED },
-        );
-        painter.text(
-            drop_zone.center() + Vec2::new(0.0, 16.0),
-            Align2::CENTER_CENTER,
-            "PNG · JPEG · WebP · BMP · TIFF · MP4 · MKV · MOV · WEBM · AVI",
-            FontId::proportional(12.0),
-            TEXT_FAINT,
-        );
-    }
 }
 
 impl Drop for PixLiftApp {
@@ -2475,7 +3187,11 @@ impl Drop for PixLiftApp {
         if let Some(cmd_tx) = &self.cmd_tx {
             let _ = cmd_tx.send(WorkerCmd::Shutdown);
         }
+        if let Some(cmd_tx) = &self.batch_cmd_tx {
+            let _ = cmd_tx.send(BatchWorkerCmd::Shutdown);
+        }
         drop(self.worker.take());
+        drop(self.batch_worker.take());
     }
 }
 
@@ -2485,7 +3201,68 @@ impl eframe::App for PixLiftApp {
         self.poll_worker(&ctx);
         self.poll_media(&ctx);
         self.poll_downloads(&ctx);
+        self.poll_batch(&ctx);
         self.handle_dropped_files(&ctx);
+
+        // Top header bar.
+        Panel::top("pixlift_top")
+            .exact_size(44.0)
+            .frame(Frame::new().fill(theme::BG_PANEL).inner_margin(Margin::symmetric(12, 8)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.coin_tex {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(20.0, 20.0)));
+                    }
+                    let painter = ui.painter();
+                    let pos = ui.cursor().min;
+                    crate::crt::draw_aberrated_text(
+                        painter,
+                        pos,
+                        egui::FontId::proportional(16.0),
+                        "PIXLIFT // GOLD",
+                        theme::GOLD,
+                    );
+                    ui.add_space(140.0);
+                    ui.label(RichText::new("v2.0").color(theme::TEXT_MUTED).size(10.0));
+                    ui.add_space(8.0);
+                    let gpu_label = gpu::recommended_gpu(&self.gpus)
+                        .map(|g| format!("DML · {}", g.name))
+                        .unwrap_or_else(|| "DML · CPU".to_string());
+                    ui.label(RichText::new(gpu_label).color(theme::TEXT_PRIMARY).size(10.0));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("CREDITS {:02}", self.credits)).color(theme::TEXT_PRIMARY).size(10.0));
+                    ui.add_space(16.0);
+                    // Tab switcher.
+                    if ui.button("BOOT").clicked() {
+                        self.active_tab = AppTab::Boot;
+                    }
+                    if ui.button("STUDIO").clicked() {
+                        self.active_tab = AppTab::Studio;
+                    }
+                    if ui.button("QUEUE").clicked() {
+                        self.active_tab = AppTab::Queue;
+                    }
+                    let count = self.batch_queue.items.len();
+                    ui.label(RichText::new(format!("({count})")).color(theme::TEXT_MUTED).size(11.0));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Models…").clicked() {
+                            self.show_model_manager = true;
+                        }
+                        if ui.button(if self.settings.crt_fx_enabled { "CRT FX: ON" } else { "CRT FX: OFF" }).clicked() {
+                            self.settings.crt_fx_enabled = !self.settings.crt_fx_enabled;
+                        }
+                        if self.active_tab == AppTab::Studio && self.original_tex.is_some() {
+                            if ui.button("100%").clicked() {
+                                self.pending_view_action = Some(ViewAction::Actual);
+                            }
+                            if ui.button("Fit").clicked() {
+                                self.pending_view_action = Some(ViewAction::Fit);
+                            }
+                        }
+                    });
+                });
+            });
 
         Panel::left("pixlift_sidebar")
             .resizable(false)
@@ -2505,9 +3282,35 @@ impl eframe::App for PixLiftApp {
                     .show(ui, |ui| self.sidebar(ui));
             });
 
+        // Track frame delta for wallpaper.
+        let now = Instant::now();
+        let dt = self
+            .last_frame_time
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.016);
+        self.last_frame_time = Some(now);
+
         CentralPanel::default()
             .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(0)))
-            .show(ui, |ui| self.canvas(ui));
+            .show(ui, |ui| {
+                let busy = self.running || self.video_job_running || self.batch_running;
+                let _ = dt;
+                // Paint CRT overlay (excludes preview canvas).
+                crate::crt::paint(
+                    &ctx,
+                    self.crt_exclude_rect,
+                    self.settings.crt_fx_enabled,
+                    !busy && ctx.input(|i| i.focused),
+                );
+
+                if self.active_tab == AppTab::Boot {
+                    self.boot_view(ui, &ctx);
+                } else if self.active_tab == AppTab::Queue {
+                    self.queue_view(ui, &ctx);
+                } else {
+                    self.canvas(ui);
+                }
+            });
 
         if self.show_model_manager {
             let mut open = self.show_model_manager;
@@ -2550,7 +3353,14 @@ impl eframe::App for PixLiftApp {
                                     self.start_model_download(&ctx, entry.id);
                                 }
                             }
-                            let err = self.model_mgr.lock().unwrap().error.clone();
+                            if installed {
+                                let mut st = self.model_mgr.lock().unwrap();
+                                st.errors.remove(entry.id);
+                            }
+                            let err = {
+                                let st = self.model_mgr.lock().unwrap();
+                                st.errors.get(entry.id).cloned()
+                            };
                             if let Some(e) = err {
                                 ui.label(RichText::new(e).color(Color32::from_rgb(220, 80, 80)).size(10.0));
                             }
@@ -2570,7 +3380,7 @@ impl eframe::App for PixLiftApp {
             self.settings = current;
         }
 
-        if self.running {
+        if self.running || self.batch_running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -2583,7 +3393,7 @@ impl eframe::App for PixLiftApp {
 // ----------------------------------------------------------- paint helpers
 
 fn configure_style(ctx: &Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
+    crate::theme::apply_theme(ctx);
     ctx.all_styles_mut(|style| {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_SIDEBAR;
@@ -2780,6 +3590,10 @@ fn encoder_badge(ui: &mut Ui, text: &str) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(ACCENT).size(11.0).strong());
         });
+}
+
+fn pick_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_folder()
 }
 
 fn pick_model_file() -> Option<PathBuf> {

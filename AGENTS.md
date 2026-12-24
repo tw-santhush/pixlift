@@ -86,6 +86,11 @@ Phase 1 uses only `ort`, `windows`, `image`, `anyhow`, `serde`, and `serde_json`
 - `src/upscaler.rs` — `ort` ONNX session, NCHW RGB preprocessing, 4x inference (Whole Frame or padded static tiles), reusable buffers, clamping, 2x Lanczos downsample for still images, alpha-channel edge-bleed and resize; plus the RGB-only 4x frame path `upscale_rgb_model_scale_into`, `FrameTimings`, and the fast pack/unpack helpers for video/benchmarks.
 - `src/video.rs` — (Phase 3/3.2) FFmpeg discovery, ffprobe metadata, encoder selection + NVENC self-test, audio copy/AAC fallback, zero-temp-file raw rgb24 pipe at 4x with FFmpeg `scale` filter for 2x output, threaded decode/infer/encode pipeline, single preview frame extraction, and `bench_video`.
 - `src/downloader.rs` — (Phase 6) pure-Rust download engine: model catalog, SHA-256 streaming downloads, cancel, atomic rename, and one-click FFmpeg installer. Uses `ureq 3` with `native-tls` via an explicit `Agent` (top-level `ureq::get` does not pick up `native-tls`).
+- `src/theme.rs` — (Phase 7) Black & Gold design system constants and `apply_theme(ctx)`; `draw_corner_brackets` helper.
+- `src/wallpaper.rs` — (Phase 7) procedural live wallpaper (retained, disabled in Phase 8 in favor of CRT).
+- `src/crt.rs` — (Phase 8) CRT overlay: scanlines, vignette, sync-tear, `draw_aberrated_text`, monitor exclude rect.
+- `src/boot.rs` — (Phase 8) boot/coin-insert diagnostics wired to real state.
+- `src/batch.rs` — (Phase 7) pure-Rust batch queue model, `collect_supported_media`, `build_batch_output_path`, queue operations.
 - `src/ui.rs` — (Phase 2/3/3.2) minimalist dark `egui` interface with GPU dropdown, before/after split slider, video mode (preview frame + streaming video upscale), tile dropdown with Whole Frame, and inline running progress strip.
 - `src/main.rs` — CLI entrypoint (`list-gpus`, `check-ffmpeg`, `upscale`, `upscale-video`, `bench-video`, `help`); with no arguments it launches the GUI via `eframe::run_native` (1180x760, min 900x600, title `PixLift`).
 
@@ -99,6 +104,20 @@ Phase 1 uses only `ort`, `windows`, `image`, `anyhow`, `serde`, and `serde_json`
 ## UI style rule (Phase 2+)
 
 Clean, flat, minimalist dark UI with open negative space, subtle 1px borders, no clutter, no neon gradients.
+
+## Phase 8 UI rules
+
+- Stitch mockup exports live in `stitch_duplicate_of_retro_pixel_upscaler_ui/` and are gitignored.
+- Embedded fonts live in `assets/fonts/` (Silkscreen, Agdasima, Spline Sans Mono) loaded via `include_bytes!`.
+- CRT overlay is disabled inside the Screen 2 preview canvas via `monitor_exclude_rect`.
+- No `Layout::bottom_up` in sidebar or queue.
+
+## Phase 7 UI rules
+
+- Use `src/theme.rs` Black & Gold palette and `apply_theme`.
+- Live wallpaper must freeze and not call `request_repaint_after` while disabled or while any upscale, preview, batch, or download job is running.
+- Keep sidebar a single sequential top-down `ScrollArea`; no `Layout::bottom_up` or manual rect positioning.
+- Batch queue reuses the cached ONNX `Engine` for all items.
 
 ## API discipline
 
