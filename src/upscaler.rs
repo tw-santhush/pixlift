@@ -273,7 +273,6 @@ impl Engine {
         blend_strength: f32,
         grain: u32,
     ) -> Result<DynamicImage> {
-        // A flag that is never set keeps the original, non-cancellable behavior.
         let never_cancel = AtomicBool::new(false);
         self.upscale_dynamic(
             image,
@@ -284,8 +283,40 @@ impl Engine {
             progress,
             blend_strength,
             grain,
+            None,
         )?
         .ok_or_else(|| anyhow!("Upscaling was cancelled"))
+    }
+
+    /// Upscale `image` to an explicit output size (target resolution preset).
+    /// The model always runs at its native 4x scale; the result is resized to
+    /// `(out_w, out_h)` with Lanczos3 when needed.
+    pub fn upscale_to_size(
+        &mut self,
+        image: &DynamicImage,
+        out_w: u32,
+        out_h: u32,
+        tile_size: usize,
+        overlap: usize,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, usize),
+        blend_strength: f32,
+        grain: u32,
+    ) -> Result<UpscaleOutcome> {
+        match self.upscale_dynamic(
+            image,
+            4,
+            tile_size,
+            overlap,
+            cancel,
+            progress,
+            blend_strength,
+            grain,
+            Some((out_w as usize, out_h as usize)),
+        )? {
+            Some(image) => Ok(UpscaleOutcome::Completed(image.to_rgba8())),
+            None => Ok(UpscaleOutcome::Cancelled),
+        }
     }
 
     /// Upscale `image` and return RGBA pixels in memory for the GUI.
@@ -313,6 +344,7 @@ impl Engine {
             progress,
             blend_strength,
             grain,
+            None,
         )? {
             Some(image) => Ok(UpscaleOutcome::Completed(image.to_rgba8())),
             None => Ok(UpscaleOutcome::Cancelled),
@@ -384,6 +416,7 @@ impl Engine {
         progress: &mut dyn FnMut(usize, usize),
         blend_strength: f32,
         grain: u32,
+        out_size: Option<(usize, usize)>,
     ) -> Result<Option<DynamicImage>> {
         if scale != 2 && scale != 4 {
             return Err(anyhow!("Scale must be 2 or 4 (got {scale})"));
@@ -421,9 +454,11 @@ impl Engine {
             return Ok(None);
         }
 
-        let out_w = width * scale;
-        let out_h = height * scale;
-        let mut final_rgb = if scale == 2 {
+        let (out_w, out_h) = match out_size {
+            Some((w, h)) => (w, h),
+            None => (width * scale, height * scale),
+        };
+        let mut final_rgb = if width * MODEL_SCALE != out_w || height * MODEL_SCALE != out_h {
             resize_rgb(
                 &rgb4,
                 width * MODEL_SCALE,

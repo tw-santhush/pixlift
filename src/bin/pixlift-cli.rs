@@ -939,6 +939,8 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
         &args.input,
         &args.output,
         args.scale,
+        out_w,
+        out_h,
         args.tile,
         args.overlap,
         video::VideoEncodeSettings {

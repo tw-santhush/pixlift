@@ -15,6 +15,23 @@ pub struct ModelEntry {
     pub sha256: &'static str,
 }
 
+/// Plain-English description used for hover tooltips in the model dropdown.
+pub fn model_description(path: &std::path::Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    match stem {
+        "realesr-general-x4v3-fp16" =>
+            "Best all-rounder for real videos, photos & social clips. Fast FP16 speed; ideal on 4 GB+ GPUs.".to_string(),
+        "realesr-general-x4v3-dn50" =>
+            "Less smooth / more natural texture for live-action footage & faces (50% denoise). Ideal on 4 GB+ GPUs.".to_string(),
+        "realesr-animevideov3" =>
+            "Fastest model — built for anime, 2D cartoons, illustrations & quick previews. Runs easily on any GPU.".to_string(),
+        _ => "Custom ONNX model — inspect results with Preview Frame first".to_string(),
+    }
+}
+
 pub static MODEL_CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "general-fp16",

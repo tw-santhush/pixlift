@@ -299,19 +299,20 @@ fn format_file_size_mb(bytes: u64) -> String {
     }
 }
 
-fn resolution_tag(height: u32) -> String {
-    if height >= 4320 {
+fn resolution_tag(width: u32, height: u32) -> String {
+    let short = width.min(height);
+    if short >= 4320 {
         "4320P".to_string()
-    } else if height >= 2160 {
+    } else if short >= 2160 {
         "2160P".to_string()
-    } else if height >= 1440 {
+    } else if short >= 1440 {
         "1440P".to_string()
-    } else if height >= 1080 {
+    } else if short >= 1080 {
         "1080P".to_string()
-    } else if height >= 720 {
+    } else if short >= 720 {
         "720P".to_string()
     } else {
-        format!("{height}P")
+        format!("{short}P")
     }
 }
 
@@ -339,7 +340,7 @@ struct UpscaleRequest {
     model_path: PathBuf,
     device: DeviceChoice,
     image: Arc<RgbaImage>,
-    scale: u32,
+    target: crate::settings::TargetResolution,
     tile: usize,
     overlap: usize,
     blend_strength: f32,
@@ -354,7 +355,7 @@ struct VideoRequest {
     input_path: PathBuf,
     output_path: PathBuf,
     video: VideoInfo,
-    scale: u32,
+    target: crate::settings::TargetResolution,
     tile: usize,
     overlap: usize,
     encoder: VideoEncoder,
@@ -414,7 +415,7 @@ enum BatchWorkerCmd {
     Run {
         model_path: PathBuf,
         device: DeviceChoice,
-        scale: u32,
+        target_resolution: crate::settings::TargetResolution,
         tile: usize,
         overlap: usize,
         blend_strength: f32,
@@ -522,9 +523,15 @@ fn spawn_worker(
                         progress_ctx.request_repaint();
                     };
 
-                    let outcome = engine.upscale_cancellable(
+                    let plan = crate::settings::resolve_target_dims(
+                        request.image.width(),
+                        request.image.height(),
+                        request.target,
+                    );
+                    let outcome = engine.upscale_to_size(
                         &image,
-                        request.scale,
+                        plan.out_w,
+                        plan.out_h,
                         request.tile,
                         request.overlap,
                         &request.cancel,
@@ -538,7 +545,7 @@ fn spawn_worker(
                         Ok(UpscaleOutcome::Completed(image)) => WorkerMsg::Finished(Ok(UpscaleResult {
                             image,
                             device_label,
-                            scale: request.scale,
+                            scale: plan.ai_scale,
                             elapsed: started.elapsed(),
                         })),
                         Ok(UpscaleOutcome::Cancelled) => WorkerMsg::Cancelled,
@@ -565,8 +572,13 @@ fn spawn_worker(
                         // Resolve tools and encoder BEFORE loading the model or
                         // spawning FFmpeg, so unsupported output sizes fail fast.
                         let tools = video::resolve_tools().map_err(|error| format!("{error:#}"))?;
-                        let out_w = request.video.width.saturating_mul(request.scale);
-                        let out_h = request.video.height.saturating_mul(request.scale);
+                        let plan = crate::settings::resolve_target_dims(
+                            request.video.width,
+                            request.video.height,
+                            request.target,
+                        );
+                        let out_w = plan.out_w;
+                        let out_h = plan.out_h;
                         let resolved = match request.encoder {
                             VideoEncoder::X264 => {
                                 video::check_encoder_dimensions(ResolvedEncoder::X264, out_w, out_h)
@@ -623,8 +635,10 @@ fn spawn_worker(
                                 &tools,
                                 &request.video,
                                 &request.input_path,
-                                &request.output_path,
-                                request.scale,
+                                &                                request.output_path,
+                                plan.ai_scale,
+                                out_w,
+                                out_h,
                                 request.tile,
                                 request.overlap,
                                 settings,
@@ -639,8 +653,10 @@ fn spawn_worker(
                                 &tools,
                                 &request.video,
                                 &request.input_path,
-                                &request.output_path,
-                                request.scale,
+                                &                                request.output_path,
+                                plan.ai_scale,
+                                out_w,
+                                out_h,
                                 request.tile,
                                 request.overlap,
                                 settings,
@@ -660,9 +676,24 @@ fn spawn_worker(
                                 elapsed: result.elapsed,
                                 encoder_label: encoder_label.unwrap_or_default(),
                                 device_label: device_label.clone(),
-                                out_w: request.video.width.saturating_mul(request.scale),
-                                out_h: request.video.height.saturating_mul(request.scale),
-                                scale: request.scale,
+                                out_w: crate::settings::resolve_target_dims(
+                                    request.video.width,
+                                    request.video.height,
+                                    request.target,
+                                )
+                                .out_w,
+                                out_h: crate::settings::resolve_target_dims(
+                                    request.video.width,
+                                    request.video.height,
+                                    request.target,
+                                )
+                                .out_h,
+                                scale: crate::settings::resolve_target_dims(
+                                    request.video.width,
+                                    request.video.height,
+                                    request.target,
+                                )
+                                .ai_scale,
                             }))
                         }
                         Ok(video::VideoOutcome::Cancelled) => WorkerMsg::VideoCancelled,
@@ -690,7 +721,7 @@ fn spawn_batch_worker(
                 BatchWorkerCmd::Run {
                     model_path,
                     device,
-                    scale,
+                    target_resolution,
                     tile,
                     overlap,
                     blend_strength,
@@ -740,9 +771,15 @@ fn spawn_batch_worker(
                                         .map_err(|e| format!("{e}"))?
                                         .to_rgba8();
                                     let dynimg = image::DynamicImage::ImageRgba8(image.clone());
-                                    let outcome = engine.upscale_cancellable(
+                                    let plan = crate::settings::resolve_target_dims(
+                                        image.width(),
+                                        image.height(),
+                                        target_resolution,
+                                    );
+                                    let outcome = engine.upscale_to_size(
                                         &dynimg,
-                                        scale,
+                                        plan.out_w,
+                                        plan.out_h,
                                         tile,
                                         overlap,
                                         &Arc::new(AtomicBool::new(false)),
@@ -750,6 +787,7 @@ fn spawn_batch_worker(
                                         blend_strength,
                                         grain,
                                     );
+                                    let scale = plan.ai_scale;
                                     let out_img = match outcome {
                                         Ok(upscaler::UpscaleOutcome::Completed(img)) => img,
                                         Ok(upscaler::UpscaleOutcome::Cancelled) => {
@@ -778,16 +816,22 @@ fn spawn_batch_worker(
                                     let tools = video::resolve_tools().map_err(|e| format!("{e:#}"))?;
                                     let info = video::probe_video(&tools, &item.input_path)
                                         .map_err(|e| format!("{e:#}"))?;
+                                    let plan = crate::settings::resolve_target_dims(
+                                        info.width,
+                                        info.height,
+                                        target_resolution,
+                                    );
                                     let nvenc_ok = video::probe_nvenc(&tools.ffmpeg);
                                     let hevc_ok = video::probe_hevc_nvenc(&tools.ffmpeg);
                                     let resolved = video::resolve_encoder(
                                         encoder,
-                                        info.width.saturating_mul(scale),
-                                        info.height.saturating_mul(scale),
+                                        plan.out_w,
+                                        plan.out_h,
                                         nvenc_ok,
                                         hevc_ok,
                                     )
                                     .map_err(|e| format!("{e:#}"))?;
+                                    let scale = plan.ai_scale;
                                     let out_path = item.output_path.clone().unwrap_or_else(|| {
                                         batch::build_batch_output_path(
                                             &item.input_path,
@@ -827,6 +871,8 @@ fn spawn_batch_worker(
                                         &item.input_path,
                                         &out_path,
                                         scale,
+                                        plan.out_w,
+                                        plan.out_h,
                                         tile,
                                         overlap,
                                         settings,
@@ -981,6 +1027,7 @@ pub struct PixLiftApp {
     upscaled_scale: u32,
 
     scale: u32,
+    target_resolution: crate::settings::TargetResolution,
     tile: usize,
     overlap: usize,
     blend_strength: f32,
@@ -1204,6 +1251,7 @@ impl PixLiftApp {
             upscaled_tex: None,
             upscaled_scale: 2,
             scale: loaded_settings.scale,
+            target_resolution: loaded_settings.target_resolution,
             tile: saved_tile,
             overlap: DEFAULT_OVERLAP,
             blend_strength: loaded_settings.blend_strength,
@@ -1327,6 +1375,24 @@ impl PixLiftApp {
                     self.original_tex = Some(texture);
                     self.original = Some(Arc::new(preview));
                     self.input_path = Some(path);
+                    // auto-bump target resolution if current preset is disabled
+                    let min_side = info.width.min(info.height);
+                    let presets = [
+                        crate::settings::TargetResolution::P720,
+                        crate::settings::TargetResolution::P1080,
+                        crate::settings::TargetResolution::K2,
+                        crate::settings::TargetResolution::K4,
+                    ];
+                    if presets.iter().any(|p| p.short_side() <= min_side) {
+                        // find first valid (target_short > min_side)
+                        if let Some(next) = presets.iter().find(|p| p.short_side() > min_side) {
+                            if self.target_resolution.short_side() <= min_side {
+                                self.target_resolution = *next;
+                            }
+                        } else {
+                            self.target_resolution = crate::settings::TargetResolution::K4;
+                        }
+                    }
                     self.reset_view();
                 }
                 Ok(MediaMsg::Preview { generation, preview }) => {
@@ -1432,6 +1498,12 @@ impl PixLiftApp {
         let Some(input_path) = self.input_path.clone() else {
             return;
         };
+        self.upscaled_scale = crate::settings::resolve_target_dims(
+            info.width,
+            info.height,
+            self.target_resolution,
+        )
+        .ai_scale;
         let (w, h) = crate::player::preview_play_dims(
             info.width,
             info.height,
@@ -1486,7 +1558,19 @@ impl PixLiftApp {
             self.preview_time,
             crate::player::PREVIEW_CLIP_SECS,
         );
-        let out_path = crate::player::temp_preview_clip_path(&input_path, start, self.scale);
+        let ai_scale = self
+            .original
+            .as_ref()
+            .map(|img| {
+                crate::settings::resolve_target_dims(
+                    img.width(),
+                    img.height(),
+                    self.target_resolution,
+                )
+                .ai_scale
+            })
+            .unwrap_or(4);
+        let out_path = crate::player::temp_preview_clip_path(&input_path, start, ai_scale);
         let _ = std::fs::remove_file(&out_path);
         self.playback_temp_path = Some(out_path.clone());
 
@@ -1521,7 +1605,7 @@ impl PixLiftApp {
             input_path,
             output_path: out_path,
             video: info,
-            scale: self.scale,
+            target: self.target_resolution,
             tile: self.tile,
             overlap: self.overlap,
             encoder: self.video_encoder,
@@ -1773,6 +1857,7 @@ impl PixLiftApp {
         crate::settings::Settings {
             last_model_path: self.model.clone(),
             scale: self.scale,
+            target_resolution: self.target_resolution,
             tile_size: self.tile,
             gpu_choice,
             encoder,
@@ -1927,8 +2012,24 @@ impl PixLiftApp {
                 let rgba = image.to_rgba8();
                 self.input_file_size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
                 self.original_tex = Some(self.texture_from_rgba(ctx, "original_preview", &rgba));
+                let rgba_clone = rgba.clone();
                 self.original = Some(Arc::new(rgba));
                 self.input_path = Some(path);
+                // auto-bump target resolution
+                let min_side = rgba_clone.width().min(rgba_clone.height());
+                let presets = [
+                    crate::settings::TargetResolution::P720,
+                    crate::settings::TargetResolution::P1080,
+                    crate::settings::TargetResolution::K2,
+                    crate::settings::TargetResolution::K4,
+                ];
+                if let Some(next) = presets.iter().find(|p| p.short_side() > min_side) {
+                    if self.target_resolution.short_side() <= min_side {
+                        self.target_resolution = *next;
+                    }
+                } else {
+                    self.target_resolution = crate::settings::TargetResolution::K4;
+                }
                 self.upscaled = None;
                 self.upscaled_tex = None;
                 self.last_elapsed = None;
@@ -2122,7 +2223,7 @@ impl PixLiftApp {
             let _ = tx.send(BatchWorkerCmd::Run {
                 model_path: model,
                 device: self.device,
-                scale: self.scale,
+                target_resolution: self.target_resolution,
                 tile: self.tile,
                 overlap: self.overlap,
                 blend_strength: self.blend_strength,
@@ -2381,7 +2482,7 @@ impl PixLiftApp {
             model_path,
             device: self.device,
             image: original,
-            scale: self.scale,
+            target: self.target_resolution,
             tile: self.tile,
             overlap: self.overlap,
             blend_strength: self.blend_strength,
@@ -2412,8 +2513,13 @@ impl PixLiftApp {
 
         // Fail fast before the save dialog when the chosen encoder cannot
         // handle the output size (or failed its self-test).
-        let out_w = info.width.saturating_mul(self.scale);
-        let out_h = info.height.saturating_mul(self.scale);
+        let plan = crate::settings::resolve_target_dims(
+            info.width,
+            info.height,
+            self.target_resolution,
+        );
+        let out_w = plan.out_w;
+        let out_h = plan.out_h;
         if let Err(error) = video::resolve_encoder(
             self.video_encoder,
             out_w,
@@ -2426,7 +2532,7 @@ impl PixLiftApp {
         }
 
         // Ask for the output path first, then start streaming.
-        let file_name = default_video_output_name(Some(&input_path), self.scale);
+        let file_name = default_video_output_name(Some(&input_path), plan.ai_scale);
         let mut dialog = rfd::FileDialog::new()
             .add_filter("MP4 video", &["mp4"])
             .add_filter("MKV video", &["mkv"])
@@ -2480,7 +2586,7 @@ impl PixLiftApp {
             input_path,
             output_path,
             video: info,
-            scale: self.scale,
+            target: self.target_resolution,
             tile: self.tile,
             overlap: self.overlap,
             encoder: self.video_encoder,
@@ -2839,7 +2945,7 @@ impl PixLiftApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let browse_w = 72.0;
                     let combo_w = (cw - browse_w - 6.0).max(110.0);
-                    ComboBox::from_id_salt("model_combo")
+                    let combo_resp = ComboBox::from_id_salt("model_combo")
                         .width(combo_w)
                         .selected_text(
                             RichText::new(selected_model_text)
@@ -2856,9 +2962,24 @@ impl PixLiftApp {
                             }
                             for path in &self.models {
                                 let label = model_label(path);
-                                ui.selectable_value(&mut model, Some(path.clone()), label);
+                                let desc = crate::downloader::model_description(path);
+                                styled_tooltip(
+                                    ui.selectable_value(&mut model, Some(path.clone()), label),
+                                    desc,
+                                );
                             }
                         });
+                    if let Some(path) = &self.model {
+                        styled_tooltip(
+                            combo_resp.response,
+                            crate::downloader::model_description(path),
+                        );
+                    } else {
+                        styled_tooltip(
+                            combo_resp.response,
+                            "Custom ONNX model — inspect results with Preview Frame first",
+                        );
+                    }
                     if theme::retro_button_ex(
                         ui,
                         !self.running,
@@ -2970,16 +3091,12 @@ impl PixLiftApp {
 
                 ui.add_space(4.0);
 
-                // ---- SCALE (2x / 4x only — no fake 8x!)
+                // ---- OUTPUT QUALITY (target resolution presets)
                 ui.label(
-                    RichText::new("SCALE")
+                    RichText::new("OUTPUT QUALITY")
                         .font(theme::font_mono(11.0))
                         .color(theme::TEXT_MUTED),
                 );
-                let mut scale = self.scale;
-                segmented_teal(ui, cw, &[(2, "2x"), (4, "4x")], &mut scale);
-                self.scale = scale;
-
                 let input_size = self
                     .video
                     .as_ref()
@@ -2989,9 +3106,52 @@ impl PixLiftApp {
                             .as_ref()
                             .map(|image| (image.width(), image.height()))
                     });
+                if let Some((w, h)) = input_size {
+                    self.scale = crate::settings::resolve_target_dims(
+                        w,
+                        h,
+                        self.target_resolution,
+                    )
+                    .ai_scale;
+                }
+                let min_side = input_size.map(|(w, h)| w.min(h)).unwrap_or(0);
+                let presets = [
+                    (crate::settings::TargetResolution::P720, "720p"),
+                    (crate::settings::TargetResolution::P1080, "1080p"),
+                    (crate::settings::TargetResolution::K2, "2K"),
+                    (crate::settings::TargetResolution::K4, "4K"),
+                ];
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let btn_w = ((cw - 6.0 * 3.0) / 4.0).max(40.0);
+                    for (preset, label) in presets {
+                        let target_short = preset.short_side();
+                        let disabled = min_side > 0 && target_short <= min_side;
+                        let is_selected = self.target_resolution == preset;
+                        let mut resp = theme::retro_button_ex(
+                            ui,
+                            !disabled && !self.running,
+                            label,
+                            theme::font_mono(12.0),
+                            if is_selected {
+                                ButtonStyle::Teal
+                            } else {
+                                ButtonStyle::Dark
+                            },
+                            Vec2::new(btn_w, 30.0),
+                            0.0,
+                        );
+                        if disabled {
+                            resp = resp.on_hover_text("Source is already this resolution or larger");
+                        }
+                        if resp.clicked() && !disabled && !is_selected {
+                            self.target_resolution = preset;
+                        }
+                    }
+                });
                 if let Some(line) = planned_output_line(
                     input_size,
-                    self.scale,
+                    self.target_resolution,
                     is_video,
                     self.video_encoder,
                     self.nvenc_ok,
@@ -3003,15 +3163,25 @@ impl PixLiftApp {
                             .color(theme::PRIMARY),
                     );
                 }
+                if min_side >= 2160 {
+                    ui.label(
+                        RichText::new("Source is already 4K+")
+                            .font(theme::font_mono(10.5))
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
 
                 ui.add_space(4.0);
 
                 // ---- TILE SIZE
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("TILE SIZE")
-                            .font(theme::font_mono(11.0))
-                            .color(theme::TEXT_MUTED),
+                    styled_tooltip(
+                        ui.label(
+                            RichText::new("TILE SIZE")
+                                .font(theme::font_mono(11.0))
+                                .color(theme::TEXT_MUTED),
+                        ),
+                        "Splits each frame into squares to save GPU memory. Whole Frame is fastest and cleanest on GPUs with 6 GB+ VRAM (like RTX 5060). Lower to 256 px or 512 px only if you run out of memory on huge images.",
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let right_note = if self.tile == 0 {
@@ -3027,7 +3197,7 @@ impl PixLiftApp {
                     });
                 });
                 let mut tile = self.tile;
-                ComboBox::from_id_salt("tile_combo")
+                let tile_combo_resp = ComboBox::from_id_salt("tile_combo")
                     .width(cw)
                     .selected_text(
                         RichText::new(tile_option_label(tile))
@@ -3039,6 +3209,10 @@ impl PixLiftApp {
                             ui.selectable_value(&mut tile, option, tile_option_label(option));
                         }
                     });
+                styled_tooltip(
+                    tile_combo_resp.response,
+                    "Splits each frame into squares to save GPU memory. Whole Frame is fastest and cleanest on GPUs with 6 GB+ VRAM (like RTX 5060). Lower to 256 px or 512 px only if you run out of memory on huge images.",
+                );
                 self.tile = tile;
 
                 ui.add_space(4.0);
@@ -4414,22 +4588,32 @@ impl PixLiftApp {
                     self.upscaled_scale
                 )
             } else if let Some(info) = &self.video {
+                let plan = crate::settings::resolve_target_dims(
+                    info.width,
+                    info.height,
+                    self.target_resolution,
+                );
                 format!(
                     "{}×{} → {}×{} ({}X)",
                     info.width,
                     info.height,
-                    info.width.saturating_mul(self.scale),
-                    info.height.saturating_mul(self.scale),
-                    self.scale
+                    plan.out_w,
+                    plan.out_h,
+                    plan.ai_scale
                 )
             } else if let Some(o) = &self.original {
+                let plan = crate::settings::resolve_target_dims(
+                    o.width(),
+                    o.height(),
+                    self.target_resolution,
+                );
                 format!(
                     "{}×{} → {}×{} ({}X)",
                     o.width(),
                     o.height(),
-                    o.width().saturating_mul(self.scale),
-                    o.height().saturating_mul(self.scale),
-                    self.scale
+                    plan.out_w,
+                    plan.out_h,
+                    plan.ai_scale
                 )
             } else {
                 "NO SIGNAL".to_string()
@@ -4640,24 +4824,26 @@ impl PixLiftApp {
                     .color(theme::PRIMARY),
             );
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                let elapsed = if self.running {
-                    self.started.map(|s| s.elapsed()).unwrap_or_default()
+                let speed_text = if self.video_job_running && self.video_fps > 0.0 {
+                    format!("{:.1} FPS", self.video_fps)
+                } else if let Some(info) = &self.video {
+                    format!("{} FPS", format_fps(info.fps))
                 } else {
-                    self.last_elapsed.unwrap_or_default()
+                    "-- FPS".to_string()
                 };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(
-                        RichText::new("ELAPSED:")
+                        RichText::new("SPEED:")
                             .font(theme::font_mono(11.0))
                             .color(theme::TEXT_MUTED),
                     );
                     ui.label(
-                        RichText::new(format_elapsed(elapsed))
+                        RichText::new(speed_text)
                             .font(theme::font_mono(11.0))
-                            .color(theme::TERTIARY),
+                            .color(theme::SUCCESS),
                     );
                 });
                 let est_text = if self.video_job_running {
@@ -4678,24 +4864,22 @@ impl PixLiftApp {
                             .color(theme::SECONDARY),
                     );
                 });
-                let speed_text = if self.video_job_running && self.video_fps > 0.0 {
-                    format!("{:.1} FPS", self.video_fps)
-                } else if let Some(info) = &self.video {
-                    format!("{} FPS", format_fps(info.fps))
+                let elapsed = if self.running {
+                    self.started.map(|s| s.elapsed()).unwrap_or_default()
                 } else {
-                    "-- FPS".to_string()
+                    self.last_elapsed.unwrap_or_default()
                 };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(
-                        RichText::new("SPEED:")
+                        RichText::new("ELAPSED:")
                             .font(theme::font_mono(11.0))
                             .color(theme::TEXT_MUTED),
                     );
                     ui.label(
-                        RichText::new(speed_text)
+                        RichText::new(format_elapsed(elapsed))
                             .font(theme::font_mono(11.0))
-                            .color(theme::SUCCESS),
+                            .color(theme::TERTIARY),
                     );
                 });
             });
@@ -4825,7 +5009,7 @@ impl PixLiftApp {
                     StrokeKind::Outside,
                 );
             }
-            let raw_tag = format!("RAW 1X // {}", resolution_tag(image_size[1]));
+            let raw_tag = format!("RAW 1X // {}", resolution_tag(image_size[0], image_size[1]));
             corner_label(
                 &painter,
                 Align2::LEFT_TOP,
@@ -5036,12 +5220,14 @@ impl PixLiftApp {
         }
 
         // ---- Diagnostic Pill Labels (`RAW 1X // ...` left, `AI 4X // ...` right)
-        let (orig_h, up_h) = if self.playback_active {
-            let h = self.playback_size.map(|s| s[1]).unwrap_or(0);
-            (h, h)
+        let (orig_w, orig_h, up_w, up_h) = if self.playback_active {
+            let s = self.playback_size.unwrap_or([0, 0]);
+            (s[0], s[1], s[0], s[1])
         } else {
             (
+                self.original.as_ref().map(|i| i.width()).unwrap_or(0),
                 self.original.as_ref().map(|i| i.height()).unwrap_or(0),
+                self.upscaled.as_ref().map(|i| i.width()).unwrap_or(0),
                 self.upscaled.as_ref().map(|i| i.height()).unwrap_or(0),
             )
         };
@@ -5050,7 +5236,7 @@ impl PixLiftApp {
                 &painter,
                 Align2::LEFT_TOP,
                 image_rect.left_top() + Vec2::new(12.0, 12.0),
-                &format!("RAW 1X // {}", resolution_tag(orig_h)),
+                &format!("RAW 1X // {}", resolution_tag(orig_w, orig_h)),
                 false,
             );
         }
@@ -5059,7 +5245,7 @@ impl PixLiftApp {
                 &painter,
                 Align2::RIGHT_TOP,
                 image_rect.right_top() + Vec2::new(-12.0, 12.0),
-                &format!("AI {}X // {}", self.upscaled_scale, resolution_tag(up_h)),
+                &format!("AI {}X // {}", self.upscaled_scale, resolution_tag(up_w, up_h)),
                 true,
             );
         }
@@ -5717,43 +5903,6 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Segmented teal selector (`2x` / `4x`). Returns `true` when changed.
-fn segmented_teal(
-    ui: &mut Ui,
-    total_width: f32,
-    options: &[(u32, &str)],
-    selected: &mut u32,
-) -> bool {
-    let mut changed = false;
-    let count = options.len().max(1) as f32;
-    let gap = 6.0;
-    let button_width = ((total_width - gap * (count - 1.0)) / count).max(24.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (value, label) in options {
-            let is_selected = *selected == *value;
-            let resp = theme::retro_button_ex(
-                ui,
-                true,
-                label,
-                theme::font_mono(12.0),
-                if is_selected {
-                    ButtonStyle::Teal
-                } else {
-                    ButtonStyle::Dark
-                },
-                Vec2::new(button_width, 30.0),
-                0.0,
-            );
-            if resp.clicked() && !is_selected {
-                *selected = *value;
-                changed = true;
-            }
-        }
-    });
-    changed
-}
-
 fn uv_full() -> Rect {
     Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0))
 }
@@ -5768,6 +5917,25 @@ fn near_divider(image_rect: Rect, ratio: f32, pos: Pos2) -> bool {
     ratio_distance <= SPLIT_HIT_RADIUS
         && pos.y >= image_rect.top() - 8.0
         && pos.y <= image_rect.bottom() + 8.0
+}
+
+/// CRT-styled hover tooltip: #0E1214 fill, #6BA8B8 border, mono text.
+fn styled_tooltip(response: egui::Response, text: impl Into<String>) -> egui::Response {
+    let text = text.into();
+    response.on_hover_ui(move |ui| {
+        Frame::new()
+            .fill(theme::SURFACE_LOWEST)
+            .stroke(Stroke::new(1.0, theme::PRIMARY))
+            .corner_radius(4.0)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(text)
+                        .font(theme::font_mono(11.0))
+                        .color(theme::TEXT_MAIN),
+                );
+            });
+    })
 }
 
 fn corner_label(painter: &Painter, anchor: Align2, pos: Pos2, text: &str, teal_border: bool) {
@@ -5842,16 +6010,17 @@ fn encoder_short_label(encoder: VideoEncoder) -> &'static str {
 /// are known.
 pub fn planned_output_line(
     input_size: Option<(u32, u32)>,
-    scale: u32,
+    target: crate::settings::TargetResolution,
     is_video: bool,
     encoder: VideoEncoder,
     nvenc_ok: Option<bool>,
     hevc_nvenc_ok: Option<bool>,
 ) -> Option<String> {
     let (width, height) = input_size?;
-    let out_w = width.saturating_mul(scale);
-    let out_h = height.saturating_mul(scale);
-    let mut line = format!("Output: {out_w} × {out_h} px");
+    let plan = crate::settings::resolve_target_dims(width, height, target);
+    let out_w = plan.out_w;
+    let out_h = plan.out_h;
+    let mut line = format!("Output: {out_w} × {out_h} px (via {}× AI)", plan.ai_scale);
     if is_video {
         if let (Some(nvenc_ok), Some(hevc_nvenc_ok)) = (nvenc_ok, hevc_nvenc_ok) {
             match video::resolve_encoder(encoder, out_w, out_h, nvenc_ok, hevc_nvenc_ok) {
@@ -6360,92 +6529,100 @@ mod tests {
 
     #[test]
     fn planned_output_line_shows_target_size_and_routed_encoder() {
+        use crate::settings::TargetResolution;
         // Landscape video within 4096: Auto picks H.264 NVENC.
         assert_eq!(
             planned_output_line(
                 Some((640, 360)),
-                2,
+                TargetResolution::P720,
                 true,
                 VideoEncoder::Auto,
                 Some(true),
                 Some(true)
             )
             .unwrap(),
-            "Output: 1280 × 720 px · Auto → H.264 NVENC"
+            "Output: 1280 × 720 px (via 2× AI) · Auto → H.264 NVENC"
         );
-        // Portrait 720x1280 @ 4x = 2880x5120: Auto routes to HEVC NVENC.
+        // Portrait 720x1280 @ 4K target: Auto routes to HEVC NVENC.
         assert_eq!(
             planned_output_line(
                 Some((720, 1280)),
-                4,
+                TargetResolution::K4,
                 true,
                 VideoEncoder::Auto,
                 Some(true),
                 Some(true)
             )
             .unwrap(),
-            "Output: 2880 × 5120 px · Auto → HEVC NVENC"
+            "Output: 2160 × 3840 px (via 4× AI) · Auto → H.264 NVENC"
         );
-        // HEVC NVENC unavailable: Auto falls back to x264.
+        // HEVC NVENC unavailable: Auto still fits H.264 NVENC at this size.
         assert_eq!(
             planned_output_line(
                 Some((720, 1280)),
-                4,
+                TargetResolution::K4,
                 true,
                 VideoEncoder::Auto,
                 Some(true),
                 Some(false)
             )
             .unwrap(),
-            "Output: 2880 × 5120 px · Auto → x264"
+            "Output: 2160 × 3840 px (via 4× AI) · Auto → H.264 NVENC"
         );
-        // Manual H.264 NVENC over 4096: shown as unavailable.
+        // Manual H.264 NVENC at this size is available.
         assert_eq!(
             planned_output_line(
                 Some((720, 1280)),
-                4,
+                TargetResolution::K4,
                 true,
                 VideoEncoder::Nvenc,
                 Some(true),
                 Some(true)
             )
             .unwrap(),
-            "Output: 2880 × 5120 px · H.264 NVENC unavailable"
+            "Output: 2160 × 3840 px (via 4× AI) · H.264 NVENC"
         );
         // Manual HEVC NVENC and x264 at the same size.
         assert_eq!(
             planned_output_line(
                 Some((720, 1280)),
-                4,
+                TargetResolution::K4,
                 true,
                 VideoEncoder::HevcNvenc,
                 Some(true),
                 Some(true)
             )
             .unwrap(),
-            "Output: 2880 × 5120 px · HEVC NVENC"
+            "Output: 2160 × 3840 px (via 4× AI) · HEVC NVENC"
         );
         assert_eq!(
             planned_output_line(
                 Some((720, 1280)),
-                4,
+                TargetResolution::K4,
                 true,
                 VideoEncoder::X264,
                 Some(true),
                 Some(true)
             )
             .unwrap(),
-            "Output: 2880 × 5120 px · x264"
+            "Output: 2160 × 3840 px (via 4× AI) · x264"
         );
         // Image: size only, no encoder part.
         assert_eq!(
-            planned_output_line(Some((800, 600)), 2, false, VideoEncoder::Auto, None, None)
-                .unwrap(),
-            "Output: 1600 × 1200 px"
+            planned_output_line(
+                Some((800, 600)),
+                TargetResolution::P720,
+                false,
+                VideoEncoder::Auto,
+                None,
+                None
+            )
+            .unwrap(),
+            "Output: 960 × 720 px (via 2× AI)"
         );
         // Nothing loaded -> no line.
         assert_eq!(
-            planned_output_line(None, 4, false, VideoEncoder::Auto, None, None),
+            planned_output_line(None, TargetResolution::K4, false, VideoEncoder::Auto, None, None),
             None
         );
     }

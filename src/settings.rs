@@ -27,6 +27,91 @@ pub enum GpuChoice {
     Cpu,
 }
 
+/// Target output resolution preset for the GUI (short-side based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetResolution {
+    P720,
+    #[default]
+    P1080,
+    K2,
+    K4,
+}
+
+impl TargetResolution {
+    /// Short-side target in pixels.
+    pub fn short_side(self) -> u32 {
+        match self {
+            Self::P720 => 720,
+            Self::P1080 => 1080,
+            Self::K2 => 1440,
+            Self::K4 => 2160,
+        }
+    }
+}
+
+/// Plan produced by [`resolve_target_dims`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetPlan {
+    pub out_w: u32,
+    pub out_h: u32,
+    pub ai_scale: u32,
+    pub needs_resize: bool,
+}
+
+/// Resolve output dimensions for a target preset, preserving aspect ratio
+/// based on the shorter side. Rounds `out_w`/`out_h` to the nearest even
+/// integer. `ai_scale` is 2 when `min(in_w, in_h) * 2 >= target_short`,
+/// otherwise 4. `needs_resize` is true when the AI pass size differs from
+/// the target size.
+pub fn resolve_target_dims(in_w: u32, in_h: u32, target: TargetResolution) -> TargetPlan {
+    if in_w == 0 || in_h == 0 {
+        return TargetPlan {
+            out_w: 0,
+            out_h: 0,
+            ai_scale: 4,
+            needs_resize: true,
+        };
+    }
+    let target_short = target.short_side();
+    let (short, long, portrait) = if in_w <= in_h {
+        (in_w, in_h, true)
+    } else {
+        (in_h, in_w, false)
+    };
+    let ratio = long as f64 / short as f64;
+    let out_short = target_short;
+    let out_long_raw = target_short as f64 * ratio;
+    let round_even = |v: f64| -> u32 {
+        let r = v.round() as u32;
+        if r % 2 == 0 {
+            r
+        } else {
+            r + 1
+        }
+    };
+    let out_short_e = round_even(out_short as f64);
+    let out_long_e = round_even(out_long_raw);
+    let (out_w, out_h) = if portrait {
+        (out_short_e, out_long_e)
+    } else {
+        (out_long_e, out_short_e)
+    };
+    let min_in = in_w.min(in_h);
+    let ai_scale = if min_in.saturating_mul(2) >= target_short {
+        2
+    } else {
+        4
+    };
+    let needs_resize = in_w.saturating_mul(ai_scale) != out_w || in_h.saturating_mul(ai_scale) != out_h;
+    TargetPlan {
+        out_w,
+        out_h,
+        ai_scale,
+        needs_resize,
+    }
+}
+
 /// Video encoder choice persisted by the GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +134,8 @@ pub struct Settings {
     pub crf: u32,
     pub blend_strength: f32,
     pub grain: u32,
+    #[serde(default = "default_target_resolution")]
+    pub target_resolution: TargetResolution,
     #[serde(default = "default_true")]
     pub live_wallpaper: bool,
     #[serde(default)]
@@ -65,6 +152,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_target_resolution() -> TargetResolution {
+    TargetResolution::K4
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -76,6 +167,7 @@ impl Default for Settings {
             crf: 18,
             blend_strength: 1.0,
             grain: 0,
+            target_resolution: TargetResolution::K4,
             live_wallpaper: true,
             batch_output_dir: None,
             skip_boot_screen: false,
@@ -182,6 +274,7 @@ mod tests {
             crf: 20,
             blend_strength: 0.65,
             grain: 4,
+            target_resolution: TargetResolution::K2,
             live_wallpaper: false,
             batch_output_dir: Some(PathBuf::from("C:/out")),
             skip_boot_screen: true,
@@ -261,6 +354,22 @@ mod tests {
         let s = Settings::from_json(json);
         assert!(s.live_wallpaper);
         assert!(s.batch_output_dir.is_none());
+    }
+
+    #[test]
+    fn resolve_target_dims_cases() {
+        use TargetResolution::*;
+        let p = resolve_target_dims(720, 1280, P1080);
+        assert_eq!((p.out_w, p.out_h, p.ai_scale, p.needs_resize), (1080, 1920, 2, true));
+        let p = resolve_target_dims(720, 1280, K2);
+        assert_eq!((p.out_w, p.out_h, p.ai_scale, p.needs_resize), (1440, 2560, 2, false));
+        let p = resolve_target_dims(720, 1280, K4);
+        assert_eq!((p.out_w, p.out_h, p.ai_scale, p.needs_resize), (2160, 3840, 4, true));
+        let p = resolve_target_dims(1280, 720, K4);
+        assert_eq!((p.out_w, p.out_h, p.ai_scale, p.needs_resize), (3840, 2160, 4, true));
+        // odd dimensions produce even outputs
+        let p = resolve_target_dims(721, 1281, P1080);
+        assert!(p.out_w % 2 == 0 && p.out_h % 2 == 0);
     }
 
     #[test]

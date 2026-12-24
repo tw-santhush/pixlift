@@ -793,7 +793,7 @@ pub fn scale_filter(
     if pipe_width == out_width && pipe_height == out_height {
         None
     } else {
-        Some(format!("scale={out_width}:{out_height}:flags=lanczos"))
+        Some(format!("scale={out_width}:{out_height}:flags=lanczos,setsar=1"))
     }
 }
 
@@ -1302,6 +1302,8 @@ pub fn upscale_video(
     input: &Path,
     output: &Path,
     scale: u32,
+    out_w: u32,
+    out_h: u32,
     tile_size: usize,
     overlap: usize,
     settings: VideoEncodeSettings,
@@ -1315,6 +1317,8 @@ pub fn upscale_video(
         input,
         output,
         scale,
+        out_w,
+        out_h,
         tile_size,
         overlap,
         settings,
@@ -1334,6 +1338,8 @@ pub fn upscale_video_clip(
     input: &Path,
     output: &Path,
     scale: u32,
+    out_w: u32,
+    out_h: u32,
     tile_size: usize,
     overlap: usize,
     settings: VideoEncodeSettings,
@@ -1349,6 +1355,8 @@ pub fn upscale_video_clip(
         input,
         output,
         scale,
+        out_w,
+        out_h,
         tile_size,
         overlap,
         settings,
@@ -1366,6 +1374,8 @@ fn upscale_video_inner(
     input: &Path,
     output: &Path,
     scale: u32,
+    out_w: u32,
+    out_h: u32,
     tile_size: usize,
     overlap: usize,
     settings: VideoEncodeSettings,
@@ -1382,14 +1392,6 @@ fn upscale_video_inner(
     if info.width == 0 || info.height == 0 {
         bail!("Video has zero width or height");
     }
-    let out_w = info
-        .width
-        .checked_mul(scale)
-        .ok_or_else(|| anyhow!("Output width is too large"))?;
-    let out_h = info
-        .height
-        .checked_mul(scale)
-        .ok_or_else(|| anyhow!("Output height is too large"))?;
     // Frames sent to FFmpeg are always at the model's native 4x size. For 2x
     // output FFmpeg's `scale` filter downsizes, so Rust never runs Lanczos on
     // the inference thread.
@@ -2306,7 +2308,7 @@ mod tests {
     fn scale_filter_downscales_2x_outputs_with_lanczos() {
         assert_eq!(
             scale_filter(2880, 5120, 1440, 2560).as_deref(),
-            Some("scale=1440:2560:flags=lanczos")
+            Some("scale=1440:2560:flags=lanczos,setsar=1")
         );
         assert_eq!(scale_filter(2880, 5120, 2880, 5120), None);
     }
@@ -2329,7 +2331,7 @@ mod tests {
             &args,
             &["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "2880x5120", "-r", "30/1", "-i", "pipe:0"]
         ));
-        assert!(contains_seq(&args, &["-vf", "scale=1440:2560:flags=lanczos"]));
+        assert!(contains_seq(&args, &["-vf", "scale=1440:2560:flags=lanczos,setsar=1"]));
         // A 4x output matches the pipe size, so no filter is added.
         let no_filter = encoder_args(
             Path::new("in.mp4"),
@@ -2754,7 +2756,7 @@ mod tests {
             Some("aac"),
             Path::new("out.mp4"),
         );
-        assert!(contains_seq(&args, &["-vf", "scale=1440:2560:flags=lanczos"]));
+        assert!(contains_seq(&args, &["-vf", "scale=1440:2560:flags=lanczos,setsar=1"]));
         assert!(!args.iter().any(|a| a == "-filter_complex"));
         assert!(!args.iter().any(|a| a.contains("noise=")));
         assert!(contains_seq(&args, &["-map", "0:v:0"]));
