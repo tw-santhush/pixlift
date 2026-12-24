@@ -299,6 +299,31 @@ fn format_file_size_mb(bytes: u64) -> String {
     }
 }
 
+/// Right preview pill text, built from the REAL upscaled output dimensions.
+/// `preset` is `Some` when a target preset produced the output; `None` means a
+/// custom size, so the AI scale step is shown instead.
+fn upscaled_badge(
+    out_w: u32,
+    out_h: u32,
+    ai_scale: u32,
+    preset: Option<crate::settings::TargetResolution>,
+) -> String {
+    let tag = resolution_tag(out_w, out_h);
+    match preset {
+        Some(preset) => format!("AI {} // {}", preset.tag(), tag),
+        None => format!("AI {}X // {}", ai_scale, tag),
+    }
+}
+
+/// Parenthetical in the `03 // REAL-TIME PREVIEW` header badge: the preset
+/// label (`4K`) when a preset is active, else the AI step (`4X`).
+fn badge_scale_note(preset: Option<crate::settings::TargetResolution>, ai_scale: u32) -> String {
+    match preset {
+        Some(preset) => preset.label().to_string(),
+        None => format!("{ai_scale}X"),
+    }
+}
+
 fn resolution_tag(width: u32, height: u32) -> String {
     let short = width.min(height);
     if short >= 4320 {
@@ -1025,6 +1050,11 @@ pub struct PixLiftApp {
     upscaled: Option<RgbaImage>,
     upscaled_tex: Option<TextureHandle>,
     upscaled_scale: u32,
+    /// Real output size of the last image upscale, video export, or clip. This
+    /// is never the capped `SplitPlayer` display texture size.
+    upscaled_output_dims: Option<(u32, u32)>,
+    /// Preset that produced `upscaled_output_dims` (`None` = custom size).
+    upscaled_output_preset: Option<crate::settings::TargetResolution>,
 
     scale: u32,
     target_resolution: crate::settings::TargetResolution,
@@ -1250,6 +1280,8 @@ impl PixLiftApp {
             upscaled: None,
             upscaled_tex: None,
             upscaled_scale: 2,
+            upscaled_output_dims: None,
+            upscaled_output_preset: None,
             scale: loaded_settings.scale,
             target_resolution: loaded_settings.target_resolution,
             tile: saved_tile,
@@ -1486,6 +1518,12 @@ impl PixLiftApp {
         self.playback_err = None;
     }
 
+    /// Forget the recorded output size (media cleared or replaced).
+    fn clear_output_dims(&mut self) {
+        self.upscaled_output_dims = None;
+        self.upscaled_output_preset = None;
+    }
+
     fn start_playback(&mut self, up_path: PathBuf, is_temp: bool, ctx: &Context) {
         self.playback_backup_original = self.original.clone();
         self.playback_backup_original_tex = self.original_tex.clone();
@@ -1498,24 +1536,42 @@ impl PixLiftApp {
         let Some(input_path) = self.input_path.clone() else {
             return;
         };
-        self.upscaled_scale = crate::settings::resolve_target_dims(
+        let plan = crate::settings::resolve_target_dims(
             info.width,
             info.height,
             self.target_resolution,
-        )
-        .ai_scale;
+        );
+        self.upscaled_scale = plan.ai_scale;
         let (w, h) = crate::player::preview_play_dims(
             info.width,
             info.height,
             crate::player::MAX_PREVIEW_PLAY_WIDTH,
         );
-        let ffmpeg = match video::resolve_tools() {
-            Ok(t) => t.ffmpeg,
+        let tools = match video::resolve_tools() {
+            Ok(t) => t,
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
                 return;
             }
         };
+        let ffmpeg = tools.ffmpeg.clone();
+        if !is_temp && self.upscaled_output_dims.is_none() {
+            // Playback of a file that already exists: probe its real size so the
+            // badge never falls back to the capped display texture.
+            let probed = video::probe_video(&tools, &up_path).ok();
+            let fallback = self.saved.as_ref().and_then(|s| s.output_size);
+            let dims = probed
+                .map(|i| (i.width, i.height))
+                .or_else(|| fallback.map(|d| (d.0, d.1)));
+            if let Some((out_w, out_h)) = dims {
+                self.upscaled_output_dims = Some((out_w, out_h));
+                self.upscaled_output_preset = if out_w == plan.out_w && out_h == plan.out_h {
+                    Some(self.target_resolution)
+                } else {
+                    None
+                };
+            }
+        }
         let start_secs = self.preview_time;
         let clip_dur = if is_temp {
             Some(crate::player::PREVIEW_CLIP_SECS)
@@ -1687,6 +1743,8 @@ impl PixLiftApp {
                         Some(self.texture_from_rgba(ctx, "upscaled_preview", &result.image));
                     self.upscaled = Some(result.image);
                     self.upscaled_scale = result.scale;
+                    self.upscaled_output_dims = Some((out_w, out_h));
+                    self.upscaled_output_preset = Some(self.target_resolution);
                     self.device_label = Some(result.device_label);
                     self.last_elapsed = Some(result.elapsed);
                     self.last_upscale_strength = self.blend_strength;
@@ -1741,6 +1799,8 @@ impl PixLiftApp {
                     self.preview_clip_job = false;
                     if was_preview_clip {
                         self.last_elapsed = Some(done.elapsed);
+                        self.upscaled_output_dims = Some((done.out_w, done.out_h));
+                        self.upscaled_output_preset = Some(self.target_resolution);
                         self.finish_run();
                         self.error = None;
                         let out_path = done.output_path.clone();
@@ -1748,6 +1808,9 @@ impl PixLiftApp {
                     } else {
                         self.last_elapsed = Some(done.elapsed);
                         self.device_label = Some(done.device_label);
+                        self.upscaled_scale = done.scale;
+                        self.upscaled_output_dims = Some((done.out_w, done.out_h));
+                        self.upscaled_output_preset = Some(self.target_resolution);
                         self.record_benchmark_score(
                             file_name(&done.output_path),
                             format!("{}×{}", done.out_w, done.out_h),
@@ -2000,6 +2063,7 @@ impl PixLiftApp {
 
     fn load_image(&mut self, ctx: &Context, path: PathBuf) {
         self.stop_playback();
+        self.clear_output_dims();
         if let Some(p) = self.playback_temp_path.take() {
             let _ = std::fs::remove_file(p);
         }
@@ -2050,6 +2114,7 @@ impl PixLiftApp {
     /// thread. Never blocks the UI thread.
     fn load_video_async(&mut self, ctx: &Context, path: PathBuf) {
         self.stop_playback();
+        self.clear_output_dims();
         if let Some(p) = self.playback_temp_path.take() {
             let _ = std::fs::remove_file(p);
         }
@@ -2745,6 +2810,7 @@ impl PixLiftApp {
                         self.video_loading = None;
                         self.preview_time = 0.0;
                         self.saved = None;
+                        self.clear_output_dims();
                     }
                 });
 
@@ -4579,13 +4645,16 @@ impl PixLiftApp {
             ui.allocate_exact_size(Vec2::new(204.0, 20.0), Sense::hover());
 
             let badge = if let (Some(o), Some(u)) = (&self.original, &self.upscaled) {
+                let preset = self
+                    .upscaled_output_preset
+                    .or(Some(self.target_resolution));
                 format!(
-                    "{}×{} → {}×{} ({}X)",
+                    "{}×{} → {}×{} ({})",
                     o.width(),
                     o.height(),
                     u.width(),
                     u.height(),
-                    self.upscaled_scale
+                    badge_scale_note(preset, self.upscaled_scale)
                 )
             } else if let Some(info) = &self.video {
                 let plan = crate::settings::resolve_target_dims(
@@ -4594,12 +4663,12 @@ impl PixLiftApp {
                     self.target_resolution,
                 );
                 format!(
-                    "{}×{} → {}×{} ({}X)",
+                    "{}×{} → {}×{} ({})",
                     info.width,
                     info.height,
                     plan.out_w,
                     plan.out_h,
-                    plan.ai_scale
+                    badge_scale_note(Some(self.target_resolution), plan.ai_scale)
                 )
             } else if let Some(o) = &self.original {
                 let plan = crate::settings::resolve_target_dims(
@@ -4608,12 +4677,12 @@ impl PixLiftApp {
                     self.target_resolution,
                 );
                 format!(
-                    "{}×{} → {}×{} ({}X)",
+                    "{}×{} → {}×{} ({})",
                     o.width(),
                     o.height(),
                     plan.out_w,
                     plan.out_h,
-                    plan.ai_scale
+                    badge_scale_note(Some(self.target_resolution), plan.ai_scale)
                 )
             } else {
                 "NO SIGNAL".to_string()
@@ -5219,17 +5288,43 @@ impl PixLiftApp {
             );
         }
 
-        // ---- Diagnostic Pill Labels (`RAW 1X // ...` left, `AI 4X // ...` right)
-        let (orig_w, orig_h, up_w, up_h) = if self.playback_active {
-            let s = self.playback_size.unwrap_or([0, 0]);
-            (s[0], s[1], s[0], s[1])
+        // ---- Diagnostic Pill Labels (`RAW 1X // ...` left, `AI 4K // ...` right)
+        // Source size is the decoded media size, never the capped playback texture.
+        let (orig_w, orig_h) = if self.playback_active {
+            self.video
+                .as_ref()
+                .map(|info| (info.width, info.height))
+                .unwrap_or((0, 0))
         } else {
             (
                 self.original.as_ref().map(|i| i.width()).unwrap_or(0),
                 self.original.as_ref().map(|i| i.height()).unwrap_or(0),
-                self.upscaled.as_ref().map(|i| i.width()).unwrap_or(0),
-                self.upscaled.as_ref().map(|i| i.height()).unwrap_or(0),
             )
+        };
+        // The right pill shows the REAL upscaled output size. It falls back to
+        // the current target plan only when no output size was recorded, and
+        // never to the downscaled `SplitPlayer` display texture.
+        let up_real = self.upscaled_output_dims.or_else(|| {
+            let (src_w, src_h) = self
+                .video
+                .as_ref()
+                .map(|info| (info.width, info.height))
+                .or_else(|| {
+                    self.original
+                        .as_ref()
+                        .map(|image| (image.width(), image.height()))
+                })?;
+            let plan = crate::settings::resolve_target_dims(
+                src_w,
+                src_h,
+                self.target_resolution,
+            );
+            Some((plan.out_w, plan.out_h))
+        });
+        let up_preset = if self.upscaled_output_dims.is_some() {
+            self.upscaled_output_preset
+        } else {
+            up_real.map(|_| self.target_resolution)
         };
         if self.preview_presentation != PreviewPresentation::Output {
             corner_label(
@@ -5241,13 +5336,15 @@ impl PixLiftApp {
             );
         }
         if self.preview_presentation != PreviewPresentation::Raw1x {
-            corner_label(
-                &painter,
-                Align2::RIGHT_TOP,
-                image_rect.right_top() + Vec2::new(-12.0, 12.0),
-                &format!("AI {}X // {}", self.upscaled_scale, resolution_tag(up_w, up_h)),
-                true,
-            );
+            if let Some((up_w, up_h)) = up_real {
+                corner_label(
+                    &painter,
+                    Align2::RIGHT_TOP,
+                    image_rect.right_top() + Vec2::new(-12.0, 12.0),
+                    &upscaled_badge(up_w, up_h, self.upscaled_scale, up_preset),
+                    true,
+                );
+            }
         }
     }
 }
@@ -6720,5 +6817,46 @@ mod tests {
             device_choice_label(DeviceChoice::DirectMl(9), &gpus, Some(2)),
             "[#9]"
         );
+    }
+
+    #[test]
+    fn upscaled_badge_uses_real_output_not_playback_texture() {
+        use crate::settings::TargetResolution;
+        // 720x1280 source played back at its own size (720x1280 texture), but the
+        // real upscaled output is 2160x3840 at the 4K target.
+        let source = (720u32, 1280u32);
+        let playback_tex = crate::player::preview_play_dims(
+            source.0,
+            source.1,
+            crate::player::MAX_PREVIEW_PLAY_WIDTH,
+        );
+        assert_eq!(playback_tex, (720, 1280));
+        let plan = crate::settings::resolve_target_dims(source.0, source.1, TargetResolution::K4);
+        assert_eq!((plan.out_w, plan.out_h), (2160, 3840));
+
+        assert_eq!(
+            upscaled_badge(plan.out_w, plan.out_h, plan.ai_scale, Some(TargetResolution::K4)),
+            "AI 4K // 2160P"
+        );
+        // The display texture size must never win.
+        assert_eq!(
+            upscaled_badge(playback_tex.0, playback_tex.1, 4, Some(TargetResolution::K4)),
+            "AI 4K // 720P"
+        );
+        assert_ne!(
+            upscaled_badge(plan.out_w, plan.out_h, plan.ai_scale, Some(TargetResolution::K4)),
+            "AI 4X // 720P"
+        );
+
+        // Preset tags, and the custom fallback that shows the AI step instead.
+        assert_eq!(upscaled_badge(1440, 2560, 2, Some(TargetResolution::K2)), "AI 2K // 1440P");
+        assert_eq!(
+            upscaled_badge(1080, 1920, 2, Some(TargetResolution::P1080)),
+            "AI 1080P // 1080P"
+        );
+        assert_eq!(upscaled_badge(2160, 3840, 4, None), "AI 4X // 2160P");
+        assert_eq!(badge_scale_note(Some(TargetResolution::K4), 4), "4K");
+        assert_eq!(badge_scale_note(Some(TargetResolution::P1080), 2), "1080p");
+        assert_eq!(badge_scale_note(None, 4), "4X");
     }
 }

@@ -48,6 +48,26 @@ impl TargetResolution {
             Self::K4 => 2160,
         }
     }
+
+    /// Small badge tag, e.g. `4K` or `1080P`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::P720 => "720P",
+            Self::P1080 => "1080P",
+            Self::K2 => "2K",
+            Self::K4 => "4K",
+        }
+    }
+
+    /// Button and header label, e.g. `4K` or `1080p`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::K2 => "2K",
+            Self::K4 => "4K",
+        }
+    }
 }
 
 /// Plan produced by [`resolve_target_dims`].
