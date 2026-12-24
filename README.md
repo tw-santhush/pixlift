@@ -46,6 +46,8 @@ micro-texture. For live-action clips, try `2x`, the `dn50` model, and
 5. Supported output containers: `.mp4`, `.mkv`, `.mov`.
 6. HEVC `.mp4` playback may need VLC, PotPlayer, or mpv if Windows Media
    Player lacks the HEVC Video Extensions.
+7. Clean Windows PCs may need the Microsoft Visual C++ Redistributable (x64) if
+   missing runtime DLLs.
 
 ## CLI reference
 
@@ -87,3 +89,5 @@ Requires Rust 1.92.0 or newer (stable-x86_64-pc-windows-msvc).
 - PixLift code: MIT (see `LICENSE`).
 - Model weights: Real-ESRGAN, BSD-3-Clause. Credit to Xintao Wang / Real-ESRGAN.
   See `models/README.md`.
+- DirectML runtime: `DirectML.dll` bundled from Microsoft (Microsoft DirectX 12
+  DirectML).

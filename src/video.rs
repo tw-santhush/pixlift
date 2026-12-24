@@ -831,9 +831,9 @@ pub fn encoder_args(
         let out_w = out_width;
         let out_h = out_height;
         let mut filter = format!(
-            "[0:v]setpts=PTS-STARTPTS,scale={out_w}:{out_h}:flags=lanczos,format=gbrp[ai];\
-             [1:v]setpts=PTS-STARTPTS,scale={out_w}:{out_h}:flags=lanczos,format=gbrp[orig];\
-             [orig][ai]blend=all_mode=normal:all_opacity={s}:shortest=1"
+            "[0:v]setpts=PTS-STARTPTS,scale={out_w}:{out_h}:flags=lanczos,setsar=1,format=gbrp[ai];\
+             [1:v]setpts=PTS-STARTPTS,scale={out_w}:{out_h}:flags=lanczos,setsar=1,format=gbrp[orig];\
+             [ai][orig]blend=all_mode=normal:all_opacity={s}:shortest=1"
         );
         if settings.grain > 0 {
             filter.push_str(&format!(",noise=alls={}:allf=t+u", settings.grain));
@@ -2664,7 +2664,8 @@ mod tests {
         // find the filter_complex argument value
         let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
         let filter = &args[fc_idx + 1];
-        assert!(filter.contains("format=gbrp"));
+        assert!(filter.contains("setsar=1"));
+        assert!(filter.contains("[ai][orig]blend=all_mode=normal:all_opacity=0.650"));
         assert!(filter.contains("all_opacity=0.650"));
         assert!(filter.contains("shortest=1"));
         assert!(filter.contains("noise=alls=2:allf=t+u"));
@@ -2689,6 +2690,8 @@ mod tests {
         );
         let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
         let filter = &args[fc_idx + 1];
+        assert!(filter.contains("setsar=1"));
+        assert!(filter.contains("[ai][orig]blend=all_mode=normal:all_opacity=0.650"));
         assert!(filter.contains("all_opacity=0.650"));
         assert!(!filter.contains("noise="));
     }

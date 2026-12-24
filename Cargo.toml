@@ -1,9 +1,10 @@
 [package]
 name = "pixlift"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/tw-santhush/pixlift"
+description = "Native Windows Rust AI upscaler for images and videos using DirectML and compact Real-ESRGAN ONNX models"
 
 [dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["directml", "download-binaries", "copy-dylibs"] }
