@@ -111,6 +111,8 @@ Clean, flat, minimalist dark UI with open negative space, subtle 1px borders, no
 - Embedded fonts live in `assets/fonts/` (Silkscreen, Agdasima, Spline Sans Mono) loaded via `include_bytes!`.
 - CRT overlay is disabled inside the Screen 2 preview canvas via `monitor_exclude_rect`.
 - No `Layout::bottom_up` in sidebar or queue.
+- Frameless window chrome (Phase 8.6): `src/main.rs` sets `with_decorations(false).with_resizable(true)` so PixLift's `PIXLIFT // GOLD` header bar is the single top bar. Custom Minimize / Maximize-Restore / Close buttons send `ViewportCommand::{Minimized, Maximized, Close}`; empty header space handles `StartDrag` and double-click maximize; invisible `6px` edge / `10px` corner strips (when unmaximized) send `ViewportCommand::BeginResize(dir)`. Note: Windows 11 Snap Layouts hover menu is not provided by frameless `winit`.
+- Split-screen preview & playback (Phase 8.6): `SplitPlayer` (`src/player.rs`) runs two synchronized `ffmpeg` raw `rgb24` pipes capped to `960px` wide (even dimensions) over a bounded `sync_channel(2)`, looping cleanly and killing/waiting both children on Pause-stop/Drop. Supports both exported videos and on-demand silent 2-second preview clips rendered via `video::upscale_video_clip` into `%TEMP%`.
 
 ## Phase 7 UI rules
 

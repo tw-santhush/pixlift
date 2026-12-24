@@ -61,7 +61,7 @@ impl LiveWallpaper {
     pub fn paint(&mut self, ui: &Ui, rect: Rect, dt_secs: f32, active: bool) {
         let painter = ui.painter_at(rect);
         // Base void.
-        painter.rect_filled(rect, 0.0, theme::BG_VOID);
+        painter.rect_filled(rect, 0.0, theme::BG_OUTER);
 
         // Ambient horizon band near the bottom.
         let band_h = rect.height() * 0.22;

@@ -3,6 +3,7 @@ pub mod boot;
 pub mod crt;
 pub mod downloader;
 pub mod gpu;
+pub mod player;
 pub mod settings;
 pub mod theme;
 pub mod tiling;

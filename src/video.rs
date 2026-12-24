@@ -1308,6 +1308,71 @@ pub fn upscale_video(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(VideoProgress),
 ) -> Result<VideoOutcome> {
+    upscale_video_inner(
+        engine,
+        tools,
+        info,
+        input,
+        output,
+        scale,
+        tile_size,
+        overlap,
+        settings,
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Upscale a short time-bounded clip (`start_secs..start_secs+duration_secs`,
+/// silent / no audio track) for instant looping split-screen video preview.
+#[allow(clippy::too_many_arguments)]
+pub fn upscale_video_clip(
+    engine: &mut Engine,
+    tools: &FfmpegTools,
+    info: &VideoInfo,
+    input: &Path,
+    output: &Path,
+    scale: u32,
+    tile_size: usize,
+    overlap: usize,
+    settings: VideoEncodeSettings,
+    start_secs: f64,
+    duration_secs: f64,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(VideoProgress),
+) -> Result<VideoOutcome> {
+    upscale_video_inner(
+        engine,
+        tools,
+        info,
+        input,
+        output,
+        scale,
+        tile_size,
+        overlap,
+        settings,
+        Some((start_secs.max(0.0), duration_secs.max(0.1))),
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upscale_video_inner(
+    engine: &mut Engine,
+    tools: &FfmpegTools,
+    info: &VideoInfo,
+    input: &Path,
+    output: &Path,
+    scale: u32,
+    tile_size: usize,
+    overlap: usize,
+    settings: VideoEncodeSettings,
+    clip_range: Option<(f64, f64)>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(VideoProgress),
+) -> Result<VideoOutcome> {
     if scale != 2 && scale != 4 {
         bail!("Scale must be 2 or 4 (got {scale})");
     }
@@ -1364,15 +1429,28 @@ pub fn upscale_video(
     let _ = std::fs::remove_file(&temp_path);
 
     let started = Instant::now();
+    let mut dec_args = decoder_args(input);
+    if let Some((start, dur)) = clip_range {
+        if let Some(pos) = dec_args.iter().position(|a| a == "-i") {
+            let mut range_args = Vec::with_capacity(4);
+            if start > 0.001 {
+                range_args.push("-ss".to_string());
+                range_args.push(format!("{start:.3}"));
+            }
+            range_args.push("-t".to_string());
+            range_args.push(format!("{dur:.3}"));
+            dec_args.splice(pos..pos, range_args);
+        }
+    }
     let mut decoder = hidden_command(&tools.ffmpeg)
-        .args(decoder_args(input))
+        .args(&dec_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("Failed to start FFmpeg decoder '{}'", tools.ffmpeg.display()))?;
 
-    let enc_args = encoder_args(
+    let mut enc_args = encoder_args(
         input,
         pipe_w,
         pipe_h,
@@ -1381,9 +1459,44 @@ pub fn upscale_video(
         &info.r_frame_rate,
         settings,
         container,
-        info.audio_codec.as_deref(),
+        if clip_range.is_some() {
+            None
+        } else {
+            info.audio_codec.as_deref()
+        },
         &temp_path,
     );
+    if let Some((start, dur)) = clip_range {
+        // Strip audio mapping for silent preview clips.
+        if let Some(map_idx) = enc_args
+            .windows(2)
+            .position(|w| w[0] == "-map" && w[1] == "1:a?")
+        {
+            enc_args.drain(map_idx..map_idx + 2);
+        }
+        // Seek the second `-i <input>` used by realism blending so it stays
+        // aligned with the clipped raw pipe.
+        let mut i_seen = 0;
+        if let Some(pos) = enc_args.iter().position(|a| {
+            if a == "-i" {
+                i_seen += 1;
+                i_seen == 2
+            } else {
+                false
+            }
+        }) {
+            let mut range_args = Vec::with_capacity(4);
+            if start > 0.001 {
+                range_args.push("-ss".to_string());
+                range_args.push(format!("{start:.3}"));
+            }
+            range_args.push("-t".to_string());
+            range_args.push(format!("{dur:.3}"));
+            enc_args.splice(pos..pos, range_args);
+        }
+        let out_pos = enc_args.len().saturating_sub(1);
+        enc_args.insert(out_pos, "-an".to_string());
+    }
     let mut encoder = match hidden_command(&tools.ffmpeg)
         .args(&enc_args)
         .stdin(Stdio::piped())
@@ -1422,7 +1535,10 @@ pub fn upscale_video(
     let dec_log = spawn_log_drain(dec_err, "pixlift-ffmpeg-dec");
     let enc_log = spawn_log_drain(enc_err, "pixlift-ffmpeg-enc");
 
-    let total_frames = info.estimated_frames;
+    let total_frames = match clip_range {
+        Some((_, dur)) => Some((dur * info.fps.max(1.0)).round().max(1.0) as u64),
+        None => info.estimated_frames,
+    };
 
     // Pipeline with three stages on separate threads and bounded queues:
     //   1. decoder thread: FFmpeg stdout -> raw rgb24 frames (recycled buffers)

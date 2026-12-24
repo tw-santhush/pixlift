@@ -130,6 +130,23 @@ pub fn sha256_matches(actual: &str, expected: &str) -> bool {
     actual.eq_ignore_ascii_case(expected)
 }
 
+pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let finalized = hasher.finalize();
+    Ok(finalized.iter().map(|b| format!("{:02x}", b)).collect::<String>())
+}
+
 pub fn is_binary_content_type(content_type: &str) -> bool {
     let ct = content_type.to_ascii_lowercase();
     !(ct.contains("text/html")
