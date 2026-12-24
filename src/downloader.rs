@@ -5,6 +5,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
+/// Speed / size class of a catalog model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelTier {
+    /// Small and fast (a few MB). Good on any DirectML GPU.
+    Compact,
+    /// Bigger, slower, more detail (tens of MB, FP32).
+    Quality,
+    /// Transformer / DAT style models. Stills and short clips only.
+    Heavy,
+}
+
+impl ModelTier {
+    /// Short uppercase tag shown on a model card, e.g. `[COMPACT]`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            ModelTier::Compact => "[COMPACT]",
+            ModelTier::Quality => "[QUALITY]",
+            ModelTier::Heavy => "[HEAVY]",
+        }
+    }
+
+    /// Group heading used by the model manager.
+    pub fn group_title(self) -> &'static str {
+        match self {
+            ModelTier::Compact => "COMPACT (FAST)",
+            ModelTier::Quality => "QUALITY (DETAILED)",
+            ModelTier::Heavy => "HEAVY (STILLS & SHORT CLIPS)",
+        }
+    }
+}
+
 pub struct ModelEntry {
     pub id: &'static str,
     pub filename: &'static str,
@@ -13,22 +44,124 @@ pub struct ModelEntry {
     pub purpose: &'static str,
     pub url: &'static str,
     pub sha256: &'static str,
+    /// Speed / size class.
+    pub tier: ModelTier,
+    /// Below this much dedicated VRAM the model is not advised.
+    pub min_vram_mb: u32,
+    /// At or above this much dedicated VRAM the model runs comfortably.
+    pub recommended_vram_mb: u32,
+    /// Suggested tile size: `None` means Whole Frame, `Some(256)` means 256 px tiles.
+    pub recommended_tile: Option<u32>,
+    /// Exact upstream license label, e.g. `"BSD-3-Clause"`.
+    pub license_label: &'static str,
+    /// True when the weights may not be used commercially.
+    pub is_non_commercial: bool,
+    /// `"FP16"` or `"FP32"` weights.
+    pub precision_note: &'static str,
+    /// Plain-English beginner text reused by the model manager and tooltips.
+    pub best_for: &'static str,
+}
+
+/// How well a catalog model fits the selected compute device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRecommendation {
+    /// Good fit on this GPU.
+    Recommended,
+    /// Runs, but slowly or with 256 px tiles.
+    HeavyTile,
+    /// CPU fallback or too little VRAM.
+    LowVram,
+}
+
+impl ModelRecommendation {
+    /// Badge text shown on the model card.
+    pub fn badge(self) -> &'static str {
+        match self {
+            ModelRecommendation::Recommended => "[★ RECOMMENDED]",
+            ModelRecommendation::HeavyTile => "[HEAVY · 256PX TILE]",
+            ModelRecommendation::LowVram => "[NOT ADVISED · LOW VRAM]",
+        }
+    }
+
+    /// Badge color as sRGB bytes: green, amber, rose.
+    pub fn color_rgb(self) -> (u8, u8, u8) {
+        match self {
+            ModelRecommendation::Recommended => (0x74, 0xB8, 0x7E),
+            ModelRecommendation::HeavyTile => (0xD4, 0xB4, 0x6A),
+            ModelRecommendation::LowVram => (0xC9, 0x6D, 0x6D),
+        }
+    }
+}
+
+/// Pick the GPU-aware badge for `model`.
+///
+/// `gpu_vram_mb` is the dedicated VRAM of the selected DirectML adapter;
+/// `None` together with `is_cpu` means no usable GPU was found.
+pub fn recommend_for_gpu(
+    model: &ModelEntry,
+    gpu_vram_mb: Option<u64>,
+    is_cpu: bool,
+) -> ModelRecommendation {
+    if is_cpu {
+        return ModelRecommendation::LowVram;
+    }
+    let Some(vram) = gpu_vram_mb else {
+        return ModelRecommendation::LowVram;
+    };
+    if vram < u64::from(model.min_vram_mb) {
+        return ModelRecommendation::LowVram;
+    }
+    if model.tier != ModelTier::Heavy && vram >= u64::from(model.recommended_vram_mb) {
+        ModelRecommendation::Recommended
+    } else {
+        ModelRecommendation::HeavyTile
+    }
+}
+
+/// Catalog entry that matches a model file, if any.
+pub fn entry_for_path(path: &std::path::Path) -> Option<&'static ModelEntry> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    MODEL_CATALOG.iter().find(|e| e.filename == name)
 }
 
 /// Plain-English description used for hover tooltips in the model dropdown.
 pub fn model_description(path: &std::path::Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    match stem {
-        "realesr-general-x4v3-fp16" =>
-            "Best all-rounder for real videos, photos & social clips. Fast FP16 speed; ideal on 4 GB+ GPUs.".to_string(),
-        "realesr-general-x4v3-dn50" =>
-            "Less smooth / more natural texture for live-action footage & faces (50% denoise). Ideal on 4 GB+ GPUs.".to_string(),
-        "realesr-animevideov3" =>
-            "Fastest model — built for anime, 2D cartoons, illustrations & quick previews. Runs easily on any GPU.".to_string(),
-        _ => "Custom ONNX model — inspect results with Preview Frame first".to_string(),
+    if let Some(entry) = entry_for_path(path) {
+        let mut text = format!(
+            "{} · {} · {:.1} MB\nSuggested tile: {}",
+            entry.best_for,
+            entry.license_label,
+            entry.size_bytes as f64 / 1_000_000.0,
+            tile_tip(entry.recommended_tile),
+        );
+        if entry.is_non_commercial {
+            text.push_str("\nNon-commercial use only.");
+        }
+        return text;
+    }
+    "Custom ONNX model — inspect results with Preview Frame first".to_string()
+}
+
+/// Tooltip text for a model, with the live GPU recommendation badge added.
+pub fn model_description_with_gpu(
+    path: &std::path::Path,
+    gpu_vram_mb: Option<u64>,
+    is_cpu: bool,
+) -> String {
+    let mut text = model_description(path);
+    if let Some(entry) = entry_for_path(path) {
+        let rec = recommend_for_gpu(entry, gpu_vram_mb, is_cpu);
+        text.push_str("\n");
+        text.push_str(rec.badge());
+    }
+    text
+}
+
+/// `"Whole Frame"` or `"256 px"` tip text for a catalog entry.
+pub fn tile_tip(tile: Option<u32>) -> String {
+    match tile {
+        None => "Whole Frame".to_string(),
+        Some(px) => format!("{px} px"),
     }
 }
 
@@ -41,6 +174,14 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         purpose: "Best balance for photos and general video (~2.4 MB).",
         url: "https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx/resolve/main/onnx/model_fp16.onnx",
         sha256: "19e86172c2f4345a40ac5b3467bcaa6702623d24f3defdf9feceb7a070f28288",
+        tier: ModelTier::Compact,
+        min_vram_mb: 2048,
+        recommended_vram_mb: 4096,
+        recommended_tile: None,
+        license_label: "BSD-3-Clause",
+        is_non_commercial: false,
+        precision_note: "FP16",
+        best_for: "Best all-rounder for real videos, photos and social clips. Fast on 4 GB+ GPUs.",
     },
     ModelEntry {
         id: "general-dn50",
@@ -50,6 +191,14 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         purpose: "Softer 50% denoise for realistic footage (~4.9 MB).",
         url: "https://huggingface.co/Danielmm78/realesrgan-general-x4v3/resolve/main/realesr-general-x4v3-dn50.onnx",
         sha256: "152a44621a7906878d0a580c0347e8bcce78bafeb949af99383fba13e81f253a",
+        tier: ModelTier::Compact,
+        min_vram_mb: 2048,
+        recommended_vram_mb: 4096,
+        recommended_tile: None,
+        license_label: "BSD-3-Clause",
+        is_non_commercial: false,
+        precision_note: "FP32",
+        best_for: "Less smooth, more natural texture for live-action footage and faces (50% denoise).",
     },
     ModelEntry {
         id: "anime-v3",
@@ -59,6 +208,65 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         purpose: "Fastest preview and animation (~1.2 MB).",
         url: "https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model_fp16.onnx",
         sha256: "3e8ba0496441c428408c9b8f1192d956100095f4a978322aa93fcd630ce144c9",
+        tier: ModelTier::Compact,
+        min_vram_mb: 1024,
+        recommended_vram_mb: 2048,
+        recommended_tile: None,
+        license_label: "BSD-3-Clause",
+        is_non_commercial: false,
+        precision_note: "FP16",
+        best_for: "Fastest model — built for anime, 2D cartoons, illustrations and quick previews.",
+    },
+    ModelEntry {
+        id: "x4plus",
+        filename: "realesrgan-x4plus.onnx",
+        display_name: "RealESRGAN x4plus — Quality",
+        size_bytes: 68_811_310,
+        purpose: "The classic Real-ESRGAN model. More detail than the compact models (~68.8 MB).",
+        url: "https://huggingface.co/liangmu261004/real-esrgan-onnx/resolve/main/RealESRGAN_x4plus.onnx",
+        sha256: "3767c17388381cfca3d7196a4a517737fefc22b57c9fd98d3bae78e98e2bebc9",
+        tier: ModelTier::Quality,
+        min_vram_mb: 4096,
+        recommended_vram_mb: 6144,
+        recommended_tile: None,
+        license_label: "BSD-3-Clause",
+        is_non_commercial: false,
+        precision_note: "FP32",
+        best_for: "Sharper detail on old photos, scans and soft video frames. Tested clean on DirectML.",
+    },
+    ModelEntry {
+        id: "ultrasharp-lite",
+        filename: "ultrasharpv2-lite-fp32.onnx",
+        display_name: "4x-UltraSharpV2 Lite — Quality",
+        size_bytes: 29_911_078,
+        purpose: "Shows texture the compact models smooth away (~29.9 MB).",
+        url: "https://huggingface.co/Kim2091/UltraSharpV2/resolve/main/4x-UltraSharpV2_Lite_fp32_op17.onnx",
+        sha256: "ba692ad6c7b59bdebbaa9951c9ef5295a6d69e7444f1c46824c3cafdaab067a8",
+        tier: ModelTier::Quality,
+        min_vram_mb: 4096,
+        recommended_vram_mb: 6144,
+        recommended_tile: None,
+        license_label: "CC BY-NC-SA 4.0",
+        is_non_commercial: true,
+        precision_note: "FP32",
+        best_for: "Best all-round detail for photos, textures and anime. For personal use only.",
+    },
+    ModelEntry {
+        id: "ultrasharp-dat2",
+        filename: "ultrasharpv2-dat2-fp32.onnx",
+        display_name: "4x-UltraSharpV2 DAT2 — Heavy",
+        size_bytes: 51_800_517,
+        purpose: "Heaviest detail model. Stills and short clips only (~51.8 MB).",
+        url: "https://huggingface.co/Kim2091/UltraSharpV2/resolve/main/4x-UltraSharpV2_fp32_op17.onnx",
+        sha256: "6c0201e3403745f39a9aa5273c50ed084cf6c4af5a71a4654c30252cf19bf0a5",
+        tier: ModelTier::Heavy,
+        min_vram_mb: 6144,
+        recommended_vram_mb: 12288,
+        recommended_tile: Some(256),
+        license_label: "CC BY-NC-SA 4.0",
+        is_non_commercial: true,
+        precision_note: "FP32",
+        best_for: "Maximum restoration on stills: compression cleanup, dehalo and denoise. Very slow on video.",
     },
 ];
 
@@ -491,11 +699,123 @@ mod tests {
             assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
             assert!(names.insert(entry.filename));
         }
-        assert_eq!(MODEL_CATALOG.len(), 3);
+        assert_eq!(MODEL_CATALOG.len(), 6);
         // Anime FP16 must point at the FP16 file, not the full-precision one.
         let anime = MODEL_CATALOG.iter().find(|e| e.id == "anime-v3").unwrap();
         assert!(anime.url.ends_with("model_fp16.onnx"));
         assert_eq!(anime.size_bytes, 1_253_495);
+        for entry in MODEL_CATALOG {
+            assert!(entry.min_vram_mb > 0);
+            assert!(entry.recommended_vram_mb >= entry.min_vram_mb);
+            assert!(!entry.license_label.is_empty());
+            assert!(!entry.best_for.is_empty());
+            assert!(matches!(entry.precision_note, "FP16" | "FP32"));
+        }
+        assert_eq!(anime.tier, ModelTier::Compact);
+        assert!(!anime.is_non_commercial);
+    }
+
+    fn test_entry(tier: ModelTier, min: u32, rec: u32) -> ModelEntry {
+        ModelEntry {
+            id: "test",
+            filename: "test.onnx",
+            display_name: "Test",
+            size_bytes: 1,
+            purpose: "",
+            url: "https://example.com/x.onnx",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            tier,
+            min_vram_mb: min,
+            recommended_vram_mb: rec,
+            recommended_tile: None,
+            license_label: "BSD-3-Clause",
+            is_non_commercial: false,
+            precision_note: "FP16",
+            best_for: "",
+        }
+    }
+
+    #[test]
+    fn recommend_8gb_rtx_5060() {
+        let compact = test_entry(ModelTier::Compact, 2048, 4096);
+        let quality = test_entry(ModelTier::Quality, 4096, 6144);
+        let heavy = test_entry(ModelTier::Heavy, 8192, 12288);
+        assert_eq!(
+            recommend_for_gpu(&compact, Some(7899), false),
+            ModelRecommendation::Recommended
+        );
+        assert_eq!(
+            recommend_for_gpu(&quality, Some(7899), false),
+            ModelRecommendation::Recommended
+        );
+        // Heavy needs 8 GB minimum, the card has 7899 MB.
+        assert_eq!(
+            recommend_for_gpu(&heavy, Some(7899), false),
+            ModelRecommendation::LowVram
+        );
+    }
+
+    #[test]
+    fn recommend_4gb_gpu() {
+        let compact = test_entry(ModelTier::Compact, 2048, 4096);
+        let quality = test_entry(ModelTier::Quality, 4096, 6144);
+        let heavy = test_entry(ModelTier::Heavy, 8192, 12288);
+        assert_eq!(
+            recommend_for_gpu(&compact, Some(4096), false),
+            ModelRecommendation::Recommended
+        );
+        assert_eq!(
+            recommend_for_gpu(&quality, Some(4096), false),
+            ModelRecommendation::HeavyTile
+        );
+        assert_eq!(
+            recommend_for_gpu(&heavy, Some(4096), false),
+            ModelRecommendation::LowVram
+        );
+    }
+
+    #[test]
+    fn recommend_2gb_gpu() {
+        let compact = test_entry(ModelTier::Compact, 2048, 4096);
+        let quality = test_entry(ModelTier::Quality, 4096, 6144);
+        assert_eq!(
+            recommend_for_gpu(&compact, Some(2048), false),
+            ModelRecommendation::HeavyTile
+        );
+        assert_eq!(
+            recommend_for_gpu(&compact, Some(2047), false),
+            ModelRecommendation::LowVram
+        );
+        assert_eq!(
+            recommend_for_gpu(&quality, Some(2048), false),
+            ModelRecommendation::LowVram
+        );
+    }
+
+    #[test]
+    fn recommend_cpu_fallback() {
+        let compact = test_entry(ModelTier::Compact, 1024, 2048);
+        assert_eq!(
+            recommend_for_gpu(&compact, Some(7899), true),
+            ModelRecommendation::LowVram
+        );
+        assert_eq!(
+            recommend_for_gpu(&compact, None, true),
+            ModelRecommendation::LowVram
+        );
+    }
+
+    #[test]
+    fn badge_text_and_colors() {
+        assert_eq!(ModelRecommendation::Recommended.badge(), "[★ RECOMMENDED]");
+        assert_eq!(ModelRecommendation::HeavyTile.badge(), "[HEAVY · 256PX TILE]");
+        assert_eq!(ModelRecommendation::LowVram.badge(), "[NOT ADVISED · LOW VRAM]");
+        assert_eq!(ModelRecommendation::Recommended.color_rgb(), (0x74, 0xB8, 0x7E));
+        assert_eq!(ModelRecommendation::HeavyTile.color_rgb(), (0xD4, 0xB4, 0x6A));
+        assert_eq!(ModelRecommendation::LowVram.color_rgb(), (0xC9, 0x6D, 0x6D));
+        assert_eq!(ModelTier::Heavy.tag(), "[HEAVY]");
+        assert_eq!(tile_tip(None), "Whole Frame");
+        assert_eq!(tile_tip(Some(256)), "256 px");
     }
 
     #[test]

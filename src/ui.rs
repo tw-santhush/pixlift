@@ -85,6 +85,73 @@ pub fn default_tile_for_vram(vram_mb: Option<u64>) -> usize {
     }
 }
 
+/// Dedicated VRAM (MB) of the adapter that the current Device choice uses.
+/// `None` means CPU fallback or no usable GPU.
+fn active_device_vram(
+    choice: DeviceChoice,
+    gpus: &[GpuAdapter],
+    recommended_id: Option<i32>,
+) -> Option<u64> {
+    let id = match choice {
+        DeviceChoice::Cpu => return None,
+        DeviceChoice::Auto => recommended_id?,
+        DeviceChoice::DirectMl(id) => id,
+    };
+    gpus.iter()
+        .find(|gpu| gpu.device_id == id)
+        .map(|gpu| gpu.dedicated_vram_mb)
+}
+
+/// True when the current Device choice runs on the CPU.
+fn active_device_is_cpu(
+    choice: DeviceChoice,
+    gpus: &[GpuAdapter],
+    recommended_id: Option<i32>,
+) -> bool {
+    match choice {
+        DeviceChoice::Cpu => true,
+        DeviceChoice::Auto => recommended_id.is_none(),
+        DeviceChoice::DirectMl(id) => !gpus.iter().any(|gpu| gpu.device_id == id),
+    }
+}
+
+/// Model manager header line, for example `DETECTED: RTX 5060 (7899 MB)`.
+fn detected_device_label(
+    choice: DeviceChoice,
+    gpus: &[GpuAdapter],
+    recommended_id: Option<i32>,
+) -> String {
+    if active_device_is_cpu(choice, gpus, recommended_id) {
+        return "DETECTED: CPU FALLBACK".to_string();
+    }
+    let id = match choice {
+        DeviceChoice::DirectMl(id) => Some(id),
+        _ => recommended_id,
+    };
+    match id.and_then(|id| gpus.iter().find(|gpu| gpu.device_id == id)) {
+        Some(gpu) => format!(
+            "DETECTED: {} ({} MB)",
+            short_gpu_name(&gpu.name),
+            gpu.dedicated_vram_mb
+        ),
+        None => "DETECTED: CPU FALLBACK".to_string(),
+    }
+}
+
+/// Tile size to switch to when a model is selected. `None` means leave the
+/// user's tile choice alone.
+pub fn auto_tile_for_model(
+    entry: Option<&crate::downloader::ModelEntry>,
+    current_tile: usize,
+) -> Option<usize> {
+    let px = entry?.recommended_tile? as usize;
+    if px == current_tile || !TILE_OPTIONS.contains(&px) {
+        None
+    } else {
+        Some(px)
+    }
+}
+
 // --------------------------------------------------------- pure UI helpers
 
 /// Clamp a split ratio to `0.0..=1.0`. Non-finite values become `0.5`.
@@ -1059,6 +1126,8 @@ pub struct PixLiftApp {
     scale: u32,
     target_resolution: crate::settings::TargetResolution,
     tile: usize,
+    /// One-line note shown under Tile Size after an automatic tile change.
+    tile_hint: Option<String>,
     overlap: usize,
     blend_strength: f32,
     grain: u32,
@@ -1285,6 +1354,7 @@ impl PixLiftApp {
             scale: loaded_settings.scale,
             target_resolution: loaded_settings.target_resolution,
             tile: saved_tile,
+            tile_hint: None,
             overlap: DEFAULT_OVERLAP,
             blend_strength: loaded_settings.blend_strength,
             grain: loaded_settings.grain,
@@ -2380,6 +2450,27 @@ impl PixLiftApp {
         self.error = None;
     }
 
+    /// Set the Tile Size to a model's suggested tile once, on selection. A
+    /// manual Tile Size change by the user is never overridden afterwards.
+    fn apply_model_tile_hint(&mut self) {
+        let next = {
+            let entry = self
+                .model
+                .as_deref()
+                .and_then(crate::downloader::entry_for_path);
+            auto_tile_for_model(entry, self.tile)
+        };
+        match next {
+            Some(px) => {
+                self.tile = px;
+                self.tile_hint = Some(format!(
+                    "Tile Size set to {px} px for this model. You can change it."
+                ));
+            }
+            None => self.tile_hint = None,
+        }
+    }
+
     fn refresh_models(&mut self) {
         self.models = discover_models();
         if self.model.is_none() {
@@ -3003,6 +3094,9 @@ impl PixLiftApp {
                         .color(theme::TEXT_MUTED),
                 );
                 let mut model = self.model.clone();
+                let tip_vram = active_device_vram(self.device, &self.gpus, self.recommended_id);
+                let tip_is_cpu =
+                    active_device_is_cpu(self.device, &self.gpus, self.recommended_id);
                 let selected_model_text = match &model {
                     Some(path) => truncate_label(&model_label(path), 24),
                     None => "No model selected".to_string(),
@@ -3028,7 +3122,9 @@ impl PixLiftApp {
                             }
                             for path in &self.models {
                                 let label = model_label(path);
-                                let desc = crate::downloader::model_description(path);
+                                let desc = crate::downloader::model_description_with_gpu(
+                                    path, tip_vram, tip_is_cpu,
+                                );
                                 styled_tooltip(
                                     ui.selectable_value(&mut model, Some(path.clone()), label),
                                     desc,
@@ -3038,7 +3134,9 @@ impl PixLiftApp {
                     if let Some(path) = &self.model {
                         styled_tooltip(
                             combo_resp.response,
-                            crate::downloader::model_description(path),
+                            crate::downloader::model_description_with_gpu(
+                                path, tip_vram, tip_is_cpu,
+                            ),
                         );
                     } else {
                         styled_tooltip(
@@ -3065,6 +3163,7 @@ impl PixLiftApp {
                 if model != self.model {
                     self.model = model;
                     self.error = None;
+                    self.apply_model_tile_hint();
                 }
                 if self.models.is_empty() {
                     if theme::retro_button_ex(
@@ -3279,7 +3378,21 @@ impl PixLiftApp {
                     tile_combo_resp.response,
                     "Splits each frame into squares to save GPU memory. Whole Frame is fastest and cleanest on GPUs with 6 GB+ VRAM (like RTX 5060). Lower to 256 px or 512 px only if you run out of memory on huge images.",
                 );
+                if tile != self.tile {
+                    // The user picked a tile size: drop the automatic note.
+                    self.tile_hint = None;
+                }
                 self.tile = tile;
+                if let Some(hint) = self.tile_hint.clone() {
+                    styled_tooltip(
+                        ui.label(
+                            RichText::new(hint)
+                                .font(theme::font_mono(10.5))
+                                .color(Color32::from_rgb(0xD4, 0xB4, 0x6A)),
+                        ),
+                        "This tile size came from the selected model. Change it any time.",
+                    );
+                }
 
                 ui.add_space(4.0);
 
@@ -5810,7 +5923,7 @@ impl eframe::App for PixLiftApp {
             )
             .open(&mut open)
             .resizable(false)
-            .default_width(440.0)
+            .default_width(500.0)
             .frame(
                 Frame::new()
                     .fill(theme::SURFACE_LOW)
@@ -5820,12 +5933,43 @@ impl eframe::App for PixLiftApp {
             )
             .show(&ctx, |ui| {
                 ui.label(
-                    RichText::new("Download compact Real-ESRGAN ONNX models (SHA-256 verified)")
+                    RichText::new("Download Real-ESRGAN ONNX models (SHA-256 verified)")
                         .font(theme::font_body(14.5))
                         .color(theme::TEXT_MUTED),
                 );
+                ui.add_space(4.0);
+                let mgr_vram = active_device_vram(self.device, &self.gpus, self.recommended_id);
+                let mgr_is_cpu =
+                    active_device_is_cpu(self.device, &self.gpus, self.recommended_id);
+                ui.label(
+                    RichText::new(detected_device_label(
+                        self.device,
+                        &self.gpus,
+                        self.recommended_id,
+                    ))
+                    .font(theme::font_mono(11.0))
+                    .color(theme::SECONDARY),
+                );
                 ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt("model_mgr_scroll")
+                    .max_height(470.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                let mut last_tier: Option<crate::downloader::ModelTier> = None;
                 for entry in crate::downloader::MODEL_CATALOG {
+                    if last_tier != Some(entry.tier) {
+                        if last_tier.is_some() {
+                            ui.add_space(8.0);
+                        }
+                        ui.label(
+                            RichText::new(entry.tier.group_title())
+                                .font(theme::font_mono(11.0))
+                                .color(theme::PRIMARY),
+                        );
+                        ui.add_space(2.0);
+                        last_tier = Some(entry.tier);
+                    }
                     theme::show_hard_card(
                         ui,
                         theme::SURFACE_CARD,
@@ -5853,11 +5997,64 @@ impl eframe::App for PixLiftApp {
                                     );
                                 });
                             });
+                            let rec = crate::downloader::recommend_for_gpu(
+                                entry,
+                                mgr_vram,
+                                mgr_is_cpu,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new(entry.tier.tag())
+                                        .font(theme::font_mono(10.5))
+                                        .color(theme::SECONDARY),
+                                );
+                                ui.label(
+                                    RichText::new(entry.precision_note)
+                                        .font(theme::font_mono(10.5))
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(entry.license_label)
+                                        .font(theme::font_mono(10.5))
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                if entry.is_non_commercial {
+                                    ui.label(
+                                        RichText::new("[NON-COMMERCIAL]")
+                                            .font(theme::font_mono(10.5))
+                                            .color(Color32::from_rgb(0xD4, 0xB4, 0x6A)),
+                                    );
+                                }
+                            });
+                            let (red, green, blue) = rec.color_rgb();
                             ui.label(
-                                RichText::new(entry.purpose)
+                                RichText::new(rec.badge())
+                                    .font(theme::font_mono(10.5))
+                                    .color(Color32::from_rgb(red, green, blue)),
+                            );
+                            ui.label(
+                                RichText::new(entry.best_for)
                                     .font(theme::font_body(13.5))
                                     .color(theme::TEXT_MUTED),
                             );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Suggested tile: {}",
+                                    crate::downloader::tile_tip(entry.recommended_tile)
+                                ))
+                                .font(theme::font_mono(10.5))
+                                .color(theme::TERTIARY),
+                            );
+                            if rec == crate::downloader::ModelRecommendation::LowVram {
+                                ui.label(
+                                    RichText::new(
+                                        "Slow on this device. You can still download it.",
+                                    )
+                                    .font(theme::font_mono(10.5))
+                                    .color(theme::TEXT_MUTED),
+                                );
+                            }
                             let installed = crate::downloader::is_model_installed(entry);
                             let active = {
                                 let st = self.model_mgr.lock().unwrap();
@@ -5946,6 +6143,7 @@ impl eframe::App for PixLiftApp {
                     );
                     ui.add_space(6.0);
                 }
+                    });
             });
             self.show_model_manager = open;
         }
@@ -6749,6 +6947,57 @@ mod tests {
         assert_eq!(default_tile_for_vram(Some(4096)), 256);
         assert_eq!(default_tile_for_vram(Some(128)), 256);
         assert_eq!(default_tile_for_vram(None), 256);
+    }
+
+    #[test]
+    fn detected_device_label_matches_active_adapter() {
+        let gpus = vec![GpuAdapter {
+            device_id: 2,
+            name: "NVIDIA GeForce RTX 5060 Laptop GPU".to_string(),
+            dedicated_vram_mb: 7899,
+            is_software: false,
+        }];
+        assert_eq!(
+            detected_device_label(DeviceChoice::Auto, &gpus, Some(2)),
+            "DETECTED: RTX 5060 (7899 MB)"
+        );
+        assert_eq!(
+            detected_device_label(DeviceChoice::DirectMl(2), &gpus, Some(2)),
+            "DETECTED: RTX 5060 (7899 MB)"
+        );
+        assert_eq!(
+            detected_device_label(DeviceChoice::Cpu, &gpus, Some(2)),
+            "DETECTED: CPU FALLBACK"
+        );
+        assert_eq!(
+            detected_device_label(DeviceChoice::Auto, &[], None),
+            "DETECTED: CPU FALLBACK"
+        );
+        assert_eq!(active_device_vram(DeviceChoice::Auto, &gpus, Some(2)), Some(7899));
+        assert_eq!(active_device_vram(DeviceChoice::Cpu, &gpus, Some(2)), None);
+        assert!(active_device_is_cpu(DeviceChoice::Cpu, &gpus, Some(2)));
+        assert!(active_device_is_cpu(DeviceChoice::DirectMl(7), &gpus, Some(2)));
+        assert!(!active_device_is_cpu(DeviceChoice::Auto, &gpus, Some(2)));
+    }
+
+    #[test]
+    fn auto_tile_follows_heavy_model_once() {
+        let heavy = crate::downloader::MODEL_CATALOG
+            .iter()
+            .find(|e| e.id == "ultrasharp-dat2")
+            .unwrap();
+        let compact = crate::downloader::MODEL_CATALOG
+            .iter()
+            .find(|e| e.id == "general-fp16")
+            .unwrap();
+        assert_eq!(heavy.recommended_tile, Some(256));
+        // Whole Frame -> 256 px for the heavy model.
+        assert_eq!(auto_tile_for_model(Some(heavy), 0), Some(256));
+        // Already 256 px: nothing to change.
+        assert_eq!(auto_tile_for_model(Some(heavy), 256), None);
+        // Compact models have no suggested tile, so the user choice stays.
+        assert_eq!(auto_tile_for_model(Some(compact), 0), None);
+        assert_eq!(auto_tile_for_model(None, 0), None);
     }
 
     #[test]

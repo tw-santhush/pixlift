@@ -14,6 +14,54 @@ All models used by PixLift follow the same contract:
 
 ## Verified sources
 
+### Quality — `RealESRGAN_x4plus` (BSD-3-Clause)
+
+- Source: https://huggingface.co/liangmu261004/real-esrgan-onnx
+- License: BSD-3-Clause (upstream Real-ESRGAN, Copyright (c) 2021 Xintao Wang)
+- Saved as `models/realesrgan-x4plus.onnx` (gitignored)
+- Size: 68,811,310 bytes
+- SHA-256: `3767c17388381cfca3d7196a4a517737fefc22b57c9fd98d3bae78e98e2bebc9`
+- Direct download:
+  https://huggingface.co/liangmu261004/real-esrgan-onnx/resolve/main/RealESRGAN_x4plus.onnx
+- ONNX details: FP32, opset 17, dynamic H/W, 4x scale. Same contract as the other models.
+- VRAM: 4 GB minimum, 6 GB recommended.
+- Tested on RTX 5060 Laptop (7899 MB), 640x360 -> 2560x1440: 2.58 s Whole Frame,
+  2.60 s with 256 px tiles. Whole Frame vs 256 px tile PSNR 47.5 dB (no visible seams).
+
+### Quality (non-commercial) — `4x-UltraSharpV2_Lite` (CC BY-NC-SA 4.0)
+
+- Source: https://huggingface.co/Kim2091/UltraSharpV2
+- License: CC BY-NC-SA 4.0 — non-commercial use only. Never bundle it with PixLift.
+- Saved as `models/ultrasharpv2-lite-fp32.onnx` (gitignored)
+- Size: 29,911,078 bytes
+- SHA-256: `ba692ad6c7b59bdebbaa9951c9ef5295a6d69e7444f1c46824c3cafdaab067a8`
+- Direct download:
+  https://huggingface.co/Kim2091/UltraSharpV2/resolve/main/4x-UltraSharpV2_Lite_fp32_op17.onnx
+- Architecture: RealPLKSR. FP32, opset 17, dynamic H/W, 4x scale.
+- VRAM: 4 GB minimum, 6 GB recommended.
+- Tested on RTX 5060 Laptop, 640x360 -> 2560x1440: 1.88 s Whole Frame, 2.36 s with
+  256 px tiles. Whole Frame vs tile PSNR 58.3 dB (no visible seams).
+- The FP16 build (`4x-UltraSharpV2_Lite_fp16_op17.onnx`) is **not** used: it declares an
+  FP16 input tensor, while PixLift feeds float32. DirectML fails with
+  `Unexpected input data type. Actual: (tensor(float)), expected: (tensor(float16))`.
+
+### Heavy (non-commercial) — `4x-UltraSharpV2` DAT2 (CC BY-NC-SA 4.0)
+
+- Source: https://huggingface.co/Kim2091/UltraSharpV2
+- License: CC BY-NC-SA 4.0 — non-commercial use only. Never bundle it with PixLift.
+- Saved as `models/ultrasharpv2-dat2-fp32.onnx` (gitignored)
+- Size: 51,800,517 bytes
+- SHA-256: `6c0201e3403745f39a9aa5273c50ed084cf6c4af5a71a4654c30252cf19bf0a5`
+- Direct download:
+  https://huggingface.co/Kim2091/UltraSharpV2/resolve/main/4x-UltraSharpV2_fp32_op17.onnx
+- Architecture: DAT2. FP32, opset 17, dynamic H/W, 4x scale. No FP16 build is used.
+- VRAM: 6 GB minimum, 12 GB recommended. Suggested tile: 256 px.
+- Tested on RTX 5060 Laptop, 640x360 -> 2560x1440: 53.8 s Whole Frame, 19.1 s with
+  256 px tiles. Output is clean (no black or NaN pixels).
+- Stills and short clips only: one 640x360 frame takes 19 s or more.
+
+### Compact models
+
 ### General photos and video — `realesr-general-x4v3`
 
 - Source: https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx
