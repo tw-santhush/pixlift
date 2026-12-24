@@ -1,5 +1,6 @@
 mod gpu;
 mod tiling;
+mod ui;
 mod upscaler;
 
 use std::path::PathBuf;
@@ -13,12 +14,14 @@ const USAGE: &str = "\
 PixLift - fast native image upscaling with Real-ESRGAN ONNX models
 
 USAGE:
+  pixlift                     Open the desktop app (GUI)
   pixlift list-gpus [--json]
   pixlift upscale --input <path> --output <path> --model <onnx_path>
                   [--scale 2|4] [--tile 256] [--overlap 16] [--gpu <id|auto|cpu>]
   pixlift help
 
 COMMANDS:
+  (no arguments) Open the desktop GUI
   list-gpus   List DXGI adapters and mark the recommended dedicated GPU
               (add --json for machine-readable output)
   upscale     Upscale one image with a Real-ESRGAN 4x ONNX model
@@ -52,6 +55,15 @@ struct UpscaleArgs {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return match run_gui() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Error: {error:#}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let command = match parse_args(&args) {
         Ok(command) => command,
         Err(message) => {
@@ -77,6 +89,24 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn run_gui() -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_title("PixLift"),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "PixLift",
+        options,
+        Box::new(|cc| Ok(Box::new(ui::PixLiftApp::new(cc)))),
+    )
+    .map_err(|error| anyhow::anyhow!("Failed to open the PixLift window: {error}"))?;
+    Ok(())
 }
 
 fn parse_args(args: &[String]) -> std::result::Result<Command, String> {

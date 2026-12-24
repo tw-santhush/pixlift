@@ -1,0 +1,1690 @@
+//! Minimalist dark `egui` interface for PixLift.
+//!
+//! Model loading and inference run on a dedicated worker thread. The UI thread
+//! sends [`WorkerCmd::Upscale`] requests and polls [`WorkerMsg`] messages, so
+//! the window stays responsive and progress animates smoothly.
+//!
+//! The worker caches the loaded [`Engine`] by `(model path, device choice)`, so
+//! repeated upscales with the same settings skip the model load.
+//!
+//! The full-resolution result is kept in memory as an [`RgbaImage`] for
+//! "Save As…", while preview textures are downscaled to the GPU's
+//! `max_texture_side` limit when needed.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use eframe::CreationContext;
+use egui::{
+    Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, Context, CursorIcon, FontId,
+    Frame, Layout, Margin, Painter, Panel, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Ui, Vec2,
+};
+use image::imageops::FilterType;
+use image::RgbaImage;
+
+use crate::gpu::{self, GpuAdapter};
+use crate::upscaler::{self, Device, Engine, UpscaleOutcome};
+
+// ----------------------------------------------------------------- palette
+
+const BG_CANVAS: Color32 = Color32::from_rgb(0x0F, 0x11, 0x15);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(0x16, 0x19, 0x20);
+const BG_INPUT: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2B);
+const BG_DROP: Color32 = Color32::from_rgb(0x12, 0x15, 0x1B);
+const BORDER: Color32 = Color32::from_rgb(0x25, 0x2A, 0x34);
+const BORDER_HOVER: Color32 = Color32::from_rgb(0x3A, 0x41, 0x50);
+const ACCENT: Color32 = Color32::from_rgb(0x4F, 0x8C, 0xFF);
+const TEXT: Color32 = Color32::from_rgb(0xE6, 0xE9, 0xEF);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x93, 0xA3);
+const TEXT_FAINT: Color32 = Color32::from_rgb(0x5E, 0x66, 0x75);
+const ERROR_BG: Color32 = Color32::from_rgb(0x2A, 0x16, 0x18);
+const ERROR_BORDER: Color32 = Color32::from_rgb(0x7A, 0x2E, 0x36);
+const ERROR_TEXT: Color32 = Color32::from_rgb(0xFF, 0xA8, 0xA8);
+
+const SIDEBAR_WIDTH: f32 = 290.0;
+const CANVAS_PADDING: f32 = 28.0;
+const SPLIT_HANDLE_RADIUS: f32 = 13.0;
+const SPLIT_HIT_RADIUS: f32 = 12.0;
+const DEFAULT_OVERLAP: usize = 16;
+const MAX_ZOOM: f32 = 16.0;
+const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
+
+// --------------------------------------------------------- pure UI helpers
+
+/// Clamp a split ratio to `0.0..=1.0`. Non-finite values become `0.5`.
+pub fn clamp_split(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+/// Screen x of the split divider inside the image rect.
+pub fn split_x(image_rect: Rect, ratio: f32) -> f32 {
+    image_rect.left() + image_rect.width() * clamp_split(ratio)
+}
+
+/// Split ratio for an absolute screen x position inside the image rect.
+pub fn split_ratio_at_x(image_rect: Rect, x: f32) -> f32 {
+    if image_rect.width() <= 0.0 {
+        return 0.5;
+    }
+    clamp_split((x - image_rect.left()) / image_rect.width())
+}
+
+/// New split ratio after dragging the divider by `delta_x` screen points.
+pub fn split_ratio_after_drag(start_ratio: f32, delta_x: f32, image_width: f32) -> f32 {
+    if image_width <= 0.0 || !delta_x.is_finite() {
+        return clamp_split(start_ratio);
+    }
+    clamp_split(clamp_split(start_ratio) + delta_x / image_width)
+}
+
+/// UV rect of the "before" (original) side: the left `0..=ratio` part.
+pub fn before_uv(ratio: f32) -> Rect {
+    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(clamp_split(ratio), 1.0))
+}
+
+/// UV rect of the "after" (upscaled) side: the right `ratio..=1` part.
+pub fn after_uv(ratio: f32) -> Rect {
+    Rect::from_min_max(Pos2::new(clamp_split(ratio), 0.0), Pos2::new(1.0, 1.0))
+}
+
+/// Aspect-fit an image of `image_size` pixels inside `canvas`, centered, with
+/// `padding` points on each side.
+pub fn aspect_fit_rect(canvas: Rect, image_size: [u32; 2], padding: f32) -> Rect {
+    let [width, height] = image_size;
+    if width == 0 || height == 0 {
+        return Rect::from_center_size(canvas.center(), Vec2::ZERO);
+    }
+    let padding = padding.max(0.0);
+    let available_w = (canvas.width() - 2.0 * padding).max(1.0);
+    let available_h = (canvas.height() - 2.0 * padding).max(1.0);
+    let scale = (available_w / width as f32)
+        .min(available_h / height as f32)
+        .max(0.0001);
+    Rect::from_center_size(
+        canvas.center(),
+        Vec2::new(width as f32 * scale, height as f32 * scale),
+    )
+}
+
+/// Default "Save As…" file name: `<stem>_<scale>x.png`.
+pub fn default_output_name(input_path: Option<&Path>, scale: u32) -> String {
+    let stem = input_path
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("image");
+    format!("{stem}_{scale}x.png")
+}
+
+/// Friendly model label from the `.onnx` file stem.
+pub fn model_label(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Preview dimensions that fit inside a `max_side` square, keeping aspect.
+/// Returns `(width, height)` unchanged when the image already fits.
+pub fn preview_dimensions(width: u32, height: u32, max_side: usize) -> (u32, u32) {
+    let max_side = max_side.max(1) as u32;
+    let longest = width.max(height);
+    if longest == 0 || longest <= max_side {
+        return (width, height);
+    }
+    let scale = max_side as f64 / longest as f64;
+    let new_w = (width as f64 * scale).round().max(1.0) as u32;
+    let new_h = (height as f64 * scale).round().max(1.0) as u32;
+    (new_w, new_h)
+}
+
+/// Clamp pan so the zoomed image cannot be dragged past the canvas edge.
+pub fn clamp_pan(pan: Vec2, display_size: Vec2, canvas_size: Vec2) -> Vec2 {
+    let max_x = ((display_size.x - canvas_size.x) * 0.5).max(0.0);
+    let max_y = ((display_size.y - canvas_size.y) * 0.5).max(0.0);
+    Vec2::new(
+        if pan.x.is_finite() { pan.x.clamp(-max_x, max_x) } else { 0.0 },
+        if pan.y.is_finite() { pan.y.clamp(-max_y, max_y) } else { 0.0 },
+    )
+}
+
+/// Format elapsed seconds as `"1.42 s"`.
+pub fn format_elapsed(elapsed: Duration) -> String {
+    format!("{:.2} s", elapsed.as_secs_f64())
+}
+
+// -------------------------------------------------------------- worker IPC
+
+/// Device choice shown in the GUI dropdown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeviceChoice {
+    Auto,
+    DirectMl(i32),
+    Cpu,
+}
+
+impl DeviceChoice {
+    fn device(self) -> Device {
+        match self {
+            Self::Auto => Device::Auto,
+            Self::DirectMl(id) => Device::DirectMl(id),
+            Self::Cpu => Device::Cpu,
+        }
+    }
+}
+
+struct UpscaleRequest {
+    model_path: PathBuf,
+    device: DeviceChoice,
+    image: Arc<RgbaImage>,
+    scale: u32,
+    tile: usize,
+    overlap: usize,
+    cancel: Arc<AtomicBool>,
+    ctx: Context,
+}
+
+enum WorkerCmd {
+    Upscale(Box<UpscaleRequest>),
+    Shutdown,
+}
+
+struct UpscaleResult {
+    image: RgbaImage,
+    device_label: String,
+    scale: u32,
+    elapsed: Duration,
+}
+
+enum WorkerMsg {
+    Loading,
+    DeviceLabel(String),
+    Progress(usize, usize),
+    Finished(Result<UpscaleResult, String>),
+    Cancelled,
+}
+
+/// Start the worker thread. It owns the cached [`Engine`].
+fn spawn_worker(
+    cmd_rx: Receiver<WorkerCmd>,
+    msg_tx: Sender<WorkerMsg>,
+) -> std::io::Result<JoinHandle<()>> {
+    let builder = std::thread::Builder::new().name("pixlift-worker".to_string());
+    builder.spawn(move || {
+        let mut cached: Option<(PathBuf, DeviceChoice, Engine)> = None;
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                WorkerCmd::Shutdown => break,
+                WorkerCmd::Upscale(request) => {
+                    let request = *request;
+                    let ctx = request.ctx.clone();
+
+                    if request.cancel.load(Ordering::Relaxed) {
+                        let _ = msg_tx.send(WorkerMsg::Cancelled);
+                        ctx.request_repaint();
+                        continue;
+                    }
+
+                    let needs_load = match &cached {
+                        Some((path, device, _)) => {
+                            *path != request.model_path || *device != request.device
+                        }
+                        None => true,
+                    };
+                    if needs_load {
+                        let _ = msg_tx.send(WorkerMsg::Loading);
+                        ctx.request_repaint();
+                        match Engine::load(&request.model_path, request.device.device()) {
+                            Ok(engine) => {
+                                cached = Some((
+                                    request.model_path.clone(),
+                                    request.device,
+                                    engine,
+                                ));
+                            }
+                            Err(error) => {
+                                cached = None;
+                                let _ = msg_tx.send(WorkerMsg::Finished(Err(format!(
+                                    "Failed to load model '{}': {error:#}",
+                                    request.model_path.display()
+                                ))));
+                                ctx.request_repaint();
+                                continue;
+                            }
+                        }
+                    }
+
+                    let Some((_, _, engine)) = cached.as_mut() else {
+                        let _ = msg_tx.send(WorkerMsg::Finished(Err(
+                            "No engine is loaded.".to_string(),
+                        )));
+                        ctx.request_repaint();
+                        continue;
+                    };
+
+                    let _ = msg_tx.send(WorkerMsg::DeviceLabel(engine.device_label().to_string()));
+                    ctx.request_repaint();
+
+                    let started = Instant::now();
+                    let image = image::DynamicImage::ImageRgba8((*request.image).clone());
+
+                    let progress_tx = msg_tx.clone();
+                    let progress_ctx = ctx.clone();
+                    let mut progress = |done: usize, total: usize| {
+                        let _ = progress_tx.send(WorkerMsg::Progress(done, total));
+                        progress_ctx.request_repaint();
+                    };
+
+                    let outcome = engine.upscale_cancellable(
+                        &image,
+                        request.scale,
+                        request.tile,
+                        request.overlap,
+                        &request.cancel,
+                        &mut progress,
+                    );
+                    let device_label = engine.device_label().to_string();
+
+                    let message = match outcome {
+                        Ok(UpscaleOutcome::Completed(image)) => WorkerMsg::Finished(Ok(UpscaleResult {
+                            image,
+                            device_label,
+                            scale: request.scale,
+                            elapsed: started.elapsed(),
+                        })),
+                        Ok(UpscaleOutcome::Cancelled) => WorkerMsg::Cancelled,
+                        Err(error) => WorkerMsg::Finished(Err(format!(
+                            "Upscaling failed: {error:#}"
+                        ))),
+                    };
+                    let _ = msg_tx.send(message);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    })
+}
+
+// --------------------------------------------------------------- app state
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    LoadingModel,
+    Running,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Fit,
+    Actual,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewAction {
+    Fit,
+    Actual,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Split,
+    Pan,
+}
+
+pub struct PixLiftApp {
+    cmd_tx: Option<Sender<WorkerCmd>>,
+    msg_rx: Receiver<WorkerMsg>,
+    worker: Option<JoinHandle<()>>,
+
+    gpus: Vec<GpuAdapter>,
+    recommended_id: Option<i32>,
+    device: DeviceChoice,
+
+    models: Vec<PathBuf>,
+    model: Option<PathBuf>,
+
+    input_path: Option<PathBuf>,
+    original: Option<Arc<RgbaImage>>,
+    original_tex: Option<TextureHandle>,
+
+    upscaled: Option<RgbaImage>,
+    upscaled_tex: Option<TextureHandle>,
+    upscaled_scale: u32,
+
+    scale: u32,
+    tile: usize,
+    overlap: usize,
+
+    running: bool,
+    cancelling: bool,
+    phase: Phase,
+    progress_done: usize,
+    progress_total: usize,
+    cancel: Arc<AtomicBool>,
+    started: Option<Instant>,
+    last_elapsed: Option<Duration>,
+    device_label: Option<String>,
+
+    error: Option<String>,
+    saved_note: Option<String>,
+
+    split: f32,
+    zoom: f32,
+    pan: Vec2,
+    view_mode: ViewMode,
+    drag_mode: Option<DragMode>,
+}
+
+impl PixLiftApp {
+    pub fn new(cc: &CreationContext<'_>) -> Self {
+        configure_style(&cc.egui_ctx);
+
+        let gpus = gpu::enumerate_gpus().unwrap_or_default();
+        let recommended_id = gpu::recommended_gpu(&gpus).map(|gpu| gpu.device_id);
+        let models = discover_models();
+        let model = pick_default_model(&models);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (msg_tx, msg_rx) = mpsc::channel::<WorkerMsg>();
+        let (cmd_tx, worker, worker_error) = match spawn_worker(cmd_rx, msg_tx) {
+            Ok(handle) => (Some(cmd_tx), Some(handle), None),
+            Err(error) => (
+                None,
+                None,
+                Some(format!("Failed to start the background worker: {error}")),
+            ),
+        };
+
+        Self {
+            cmd_tx,
+            msg_rx,
+            worker,
+            gpus,
+            recommended_id,
+            device: DeviceChoice::Auto,
+            models,
+            model,
+            input_path: None,
+            original: None,
+            original_tex: None,
+            upscaled: None,
+            upscaled_tex: None,
+            upscaled_scale: 2,
+            scale: 2,
+            tile: 256,
+            overlap: DEFAULT_OVERLAP,
+            running: false,
+            cancelling: false,
+            phase: Phase::Idle,
+            progress_done: 0,
+            progress_total: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: None,
+            last_elapsed: None,
+            device_label: None,
+            error: worker_error,
+            saved_note: None,
+            split: 0.5,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            view_mode: ViewMode::Fit,
+            drag_mode: None,
+        }
+    }
+
+    // ------------------------------------------------------- worker events
+
+    fn poll_worker(&mut self, ctx: &Context) {
+        loop {
+            match self.msg_rx.try_recv() {
+                Ok(WorkerMsg::Loading) => {
+                    self.phase = Phase::LoadingModel;
+                }
+                Ok(WorkerMsg::DeviceLabel(label)) => {
+                    self.device_label = Some(label);
+                }
+                Ok(WorkerMsg::Progress(done, total)) => {
+                    self.phase = Phase::Running;
+                    self.progress_done = done;
+                    self.progress_total = total;
+                }
+                Ok(WorkerMsg::Finished(Ok(result))) => {
+                    self.upscaled_tex =
+                        Some(self.texture_from_rgba(ctx, "upscaled_preview", &result.image));
+                    self.upscaled = Some(result.image);
+                    self.upscaled_scale = result.scale;
+                    self.device_label = Some(result.device_label);
+                    self.last_elapsed = Some(result.elapsed);
+                    self.finish_run();
+                    self.error = None;
+                    self.saved_note = None;
+                    self.split = 0.5;
+                    self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
+                    self.view_mode = ViewMode::Fit;
+                }
+                Ok(WorkerMsg::Finished(Err(message))) => {
+                    self.finish_run();
+                    self.error = Some(message);
+                }
+                Ok(WorkerMsg::Cancelled) => {
+                    self.finish_run();
+                    self.progress_done = 0;
+                    self.progress_total = 0;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.running {
+                        self.finish_run();
+                        self.error = Some("The background worker stopped unexpectedly.".to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish_run(&mut self) {
+        self.running = false;
+        self.cancelling = false;
+        self.phase = Phase::Idle;
+        self.started = None;
+        self.drag_mode = None;
+    }
+
+    fn texture_from_rgba(&self, ctx: &Context, name: &str, image: &RgbaImage) -> TextureHandle {
+        let max_side = ctx.input(|i| i.max_texture_side).max(1);
+        let preview = make_preview(image, max_side);
+        let color = ColorImage::from_rgba_unmultiplied(
+            [preview.width() as usize, preview.height() as usize],
+            preview.as_raw(),
+        );
+        ctx.load_texture(name, color, TextureOptions::LINEAR)
+    }
+
+    // -------------------------------------------------------- file actions
+
+    fn handle_dropped_files(&mut self, ctx: &Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| {
+                    let path = file.path();
+                    if path.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(path.to_path_buf())
+                    }
+                })
+                .collect()
+        });
+        if self.running || dropped.is_empty() {
+            return;
+        }
+        for path in dropped {
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase());
+            match extension.as_deref() {
+                Some("onnx") => self.add_external_model(path),
+                Some(ext) if IMAGE_EXTENSIONS.contains(&ext) || ext == "tiff" => {
+                    self.load_image(ctx, path)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn load_image(&mut self, ctx: &Context, path: PathBuf) {
+        match image::open(&path) {
+            Ok(image) => {
+                let rgba = image.to_rgba8();
+                self.original_tex = Some(self.texture_from_rgba(ctx, "original_preview", &rgba));
+                self.original = Some(Arc::new(rgba));
+                self.input_path = Some(path);
+                self.upscaled = None;
+                self.upscaled_tex = None;
+                self.last_elapsed = None;
+                self.error = None;
+                self.saved_note = None;
+                self.split = 0.5;
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+                self.view_mode = ViewMode::Fit;
+            }
+            Err(error) => {
+                self.error = Some(format!(
+                    "Failed to open image '{}': {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn add_external_model(&mut self, path: PathBuf) {
+        if !self.models.iter().any(|existing| existing == &path) {
+            self.models.push(path.clone());
+            self.models.sort_by_key(|p| model_label(p).to_ascii_lowercase());
+        }
+        self.model = Some(path);
+        self.error = None;
+    }
+
+    fn start_upscale(&mut self, ctx: &Context) {
+        let Some(original) = self.original.clone() else {
+            return;
+        };
+        let Some(model_path) = self.model.clone() else {
+            return;
+        };
+        let Some(cmd_tx) = &self.cmd_tx else {
+            self.error = Some("The background worker is not available.".to_string());
+            return;
+        };
+
+        self.error = None;
+        self.saved_note = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancelling = false;
+        self.running = true;
+        self.phase = Phase::LoadingModel;
+        self.progress_done = 0;
+        self.progress_total = 0;
+        self.started = Some(Instant::now());
+        self.last_elapsed = None;
+
+        let request = UpscaleRequest {
+            model_path,
+            device: self.device,
+            image: original,
+            scale: self.scale,
+            tile: self.tile,
+            overlap: self.overlap,
+            cancel: self.cancel.clone(),
+            ctx: ctx.clone(),
+        };
+        if cmd_tx.send(WorkerCmd::Upscale(Box::new(request))).is_err() {
+            self.finish_run();
+            self.error = Some("The background worker stopped unexpectedly.".to_string());
+        }
+    }
+
+    fn save_as(&mut self) {
+        let Some(image) = &self.upscaled else {
+            return;
+        };
+        let file_name = default_output_name(self.input_path.as_deref(), self.upscaled_scale);
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("PNG image", &["png"])
+            .add_filter("WebP image", &["webp"])
+            .add_filter("JPEG image", &["jpg", "jpeg"])
+            .set_file_name(file_name.as_str());
+        if let Some(parent) = self
+            .input_path
+            .as_deref()
+            .and_then(|path| path.parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        match upscaler::save_rgba_image(image, &path) {
+            Ok(()) => {
+                self.saved_note = Some(format!("Saved to {}", path.display()));
+                self.error = None;
+            }
+            Err(error) => {
+                self.error = Some(format!("Failed to save image: {error:#}"));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- sidebar
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let full_w = ui.available_width();
+
+        // ---- File section
+        section_title(ui, "IMAGE");
+        let open_enabled = !self.running;
+        if ui
+            .add_enabled(
+                open_enabled,
+                flat_button("Open Image").min_size(Vec2::new(full_w, 32.0)),
+            )
+            .clicked()
+        {
+            if let Some(path) = pick_image_file() {
+                self.load_image(&ctx, path);
+            }
+        }
+        ui.add_space(4.0);
+        match (&self.input_path, &self.original) {
+            (Some(path), Some(image)) => {
+                ui.label(RichText::new(file_name(path)).color(TEXT).size(13.0).strong());
+                ui.label(
+                    RichText::new(format!("{} × {} px", image.width(), image.height()))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+            }
+            _ => {
+                ui.label(RichText::new("No image loaded").color(TEXT_MUTED).size(12.0));
+            }
+        }
+        ui.label(
+            RichText::new("You can also drag & drop an image.")
+                .color(TEXT_FAINT)
+                .size(11.0),
+        );
+
+        ui.add_space(16.0);
+
+        // ---- Model dropdown
+        section_title(ui, "MODEL");
+        let mut model = self.model.clone();
+        let selected_model_text = match &model {
+            Some(path) => model_label(path),
+            None => "No model selected".to_string(),
+        };
+        ComboBox::from_id_salt("model_combo")
+            .width(full_w)
+            .selected_text(RichText::new(selected_model_text).color(TEXT).size(13.0))
+            .show_ui(ui, |ui| {
+                if self.models.is_empty() {
+                    ui.label(
+                        RichText::new("No .onnx files found in models/")
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                }
+                for path in &self.models {
+                    let label = model_label(path);
+                    ui.selectable_value(&mut model, Some(path.clone()), label);
+                }
+            });
+        if model != self.model {
+            self.model = model;
+            self.error = None;
+        }
+        ui.add_space(6.0);
+        if ui
+            .add_enabled(
+                !self.running,
+                flat_button("Browse…").min_size(Vec2::new(full_w, 30.0)),
+            )
+            .clicked()
+        {
+            if let Some(path) = pick_model_file() {
+                self.add_external_model(path);
+            }
+        }
+
+        ui.add_space(16.0);
+
+        // ---- Scale segmented selector
+        section_title(ui, "SCALE");
+        let mut scale = self.scale;
+        segmented(ui, full_w, &[(2, "2×"), (4, "4×")], &mut scale);
+        self.scale = scale;
+
+        ui.add_space(16.0);
+
+        // ---- Tile size
+        section_title(ui, "TILE SIZE");
+        let mut tile = self.tile;
+        ComboBox::from_id_salt("tile_combo")
+            .width(full_w)
+            .selected_text(RichText::new(format!("{tile} px")).color(TEXT).size(13.0))
+            .show_ui(ui, |ui| {
+                for option in [128usize, 256, 512] {
+                    ui.selectable_value(&mut tile, option, format!("{option} px"));
+                }
+            });
+        self.tile = tile;
+        ui.label(
+            RichText::new(format!("Overlap: {} px", self.overlap))
+                .color(TEXT_FAINT)
+                .size(11.0),
+        );
+
+        ui.add_space(16.0);
+
+        // ---- Device dropdown
+        section_title(ui, "DEVICE");
+        let mut device = self.device;
+        let selected_device_text =
+            device_choice_label(device, &self.gpus, self.recommended_id);
+        let auto_label = auto_label(&self.gpus, self.recommended_id);
+        let gpu_entries: Vec<(DeviceChoice, String)> = self
+            .gpus
+            .iter()
+            .map(|gpu| {
+                (
+                    DeviceChoice::DirectMl(gpu.device_id),
+                    format!(
+                        "[#{}] {} ({} MB)",
+                        gpu.device_id, gpu.name, gpu.dedicated_vram_mb
+                    ),
+                )
+            })
+            .collect();
+        ComboBox::from_id_salt("device_combo")
+            .width(full_w)
+            .selected_text(RichText::new(selected_device_text).color(TEXT).size(12.0))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut device, DeviceChoice::Auto, auto_label);
+                for (choice, label) in gpu_entries {
+                    ui.selectable_value(&mut device, choice, label);
+                }
+                ui.selectable_value(&mut device, DeviceChoice::Cpu, "CPU Fallback");
+            });
+        self.device = device;
+
+        ui.add_space(20.0);
+
+        // ---- Actions
+        let can_upscale = !self.running && self.original.is_some() && self.model.is_some();
+        if ui
+            .add_enabled(
+                can_upscale,
+                accent_button("Upscale").min_size(Vec2::new(full_w, 36.0)),
+            )
+            .clicked()
+        {
+            self.start_upscale(&ctx);
+        }
+
+        if self.running {
+            ui.add_space(6.0);
+            let label = if self.cancelling { "Cancelling…" } else { "Cancel" };
+            if ui
+                .add_enabled(
+                    !self.cancelling,
+                    flat_button(label).min_size(Vec2::new(full_w, 30.0)),
+                )
+                .clicked()
+            {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.cancelling = true;
+            }
+        }
+
+        ui.add_space(6.0);
+        let can_save = self.upscaled.is_some() && !self.running;
+        if ui
+            .add_enabled(
+                can_save,
+                flat_button("Save As…").min_size(Vec2::new(full_w, 30.0)),
+            )
+            .clicked()
+        {
+            self.save_as();
+        }
+
+        // ---- Bottom status strip (added bottom-up)
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            if let Some(note) = &self.saved_note {
+                ui.label(RichText::new(note).color(TEXT_MUTED).size(11.0));
+                ui.add_space(6.0);
+            }
+
+            if let Some(error) = self.error.clone() {
+                Frame::new()
+                    .fill(ERROR_BG)
+                    .stroke(Stroke::new(1.0, ERROR_BORDER))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_max_width((full_w - 16.0).max(60.0));
+                        ui.label(RichText::new(error).color(ERROR_TEXT).size(12.0));
+                    });
+                ui.add_space(6.0);
+            }
+
+            if let Some(image) = &self.upscaled {
+                ui.label(
+                    RichText::new(format!(
+                        "{} × {} px · {}×",
+                        image.width(),
+                        image.height(),
+                        self.upscaled_scale
+                    ))
+                    .color(TEXT)
+                    .size(12.0),
+                );
+                if let Some(device) = &self.device_label {
+                    ui.label(RichText::new(device).color(TEXT_FAINT).size(11.0));
+                }
+                ui.add_space(6.0);
+            }
+
+            if self.running {
+                let fraction = if self.progress_total > 0 {
+                    self.progress_done as f32 / self.progress_total as f32
+                } else {
+                    0.0
+                };
+                let status_text = match self.phase {
+                    Phase::LoadingModel => "Loading model…".to_string(),
+                    _ if self.progress_total > 0 => format!(
+                        "Tile {} / {}",
+                        self.progress_done.min(self.progress_total),
+                        self.progress_total
+                    ),
+                    _ => "Starting…".to_string(),
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(full_w)
+                        .fill(ACCENT),
+                );
+                ui.label(RichText::new(status_text).color(TEXT).size(12.0));
+                let elapsed = self.started.map(|s| s.elapsed()).unwrap_or_default();
+                ui.label(
+                    RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
+                        .color(TEXT_MUTED)
+                        .size(11.0),
+                );
+            } else if let Some(elapsed) = self.last_elapsed {
+                ui.label(
+                    RichText::new(format!("Done in {}", format_elapsed(elapsed)))
+                        .color(TEXT_MUTED)
+                        .size(11.0),
+                );
+            }
+        });
+    }
+
+    // -------------------------------------------------------------- canvas
+
+    fn canvas(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let mut view_action: Option<ViewAction> = None;
+
+        // View-mode toggle (only when a result is ready).
+        if self.upscaled_tex.is_some() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(16.0);
+                    let mut selected = match self.view_mode {
+                        ViewMode::Fit => 0u32,
+                        ViewMode::Actual => 1,
+                        ViewMode::Custom => 2,
+                    };
+                    if segmented(ui, 150.0, &[(0, "Fit"), (1, "100%")], &mut selected) {
+                        view_action = Some(if selected == 0 {
+                            ViewAction::Fit
+                        } else {
+                            ViewAction::Actual
+                        });
+                    }
+                });
+            });
+        }
+
+        let canvas_rect = ui.available_rect_before_wrap();
+        if canvas_rect.width() < 4.0 || canvas_rect.height() < 4.0 {
+            return;
+        }
+        let response = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
+        let painter = ui.painter_at(canvas_rect);
+
+        if self.original_tex.is_none() {
+            self.paint_empty_state(&ctx, &painter, canvas_rect, &response);
+            return;
+        }
+
+        if self.upscaled_tex.is_none() {
+            let image_size = self
+                .original
+                .as_ref()
+                .map(|image| [image.width(), image.height()])
+                .unwrap_or([0, 0]);
+            let rect = aspect_fit_rect(canvas_rect, image_size, CANVAS_PADDING);
+            if let Some(texture) = &self.original_tex {
+                painter.rect_filled(rect.expand(1.0), 4.0, BG_DROP);
+                painter.image(texture.id(), rect, uv_full(), Color32::WHITE);
+                painter.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Outside);
+            }
+            corner_label(
+                &painter,
+                Align2::LEFT_TOP,
+                canvas_rect.left_top() + Vec2::new(16.0, 14.0),
+                "Original",
+            );
+            return;
+        }
+
+        let (Some(before_tex), Some(after_tex)) =
+            (self.original_tex.clone(), self.upscaled_tex.clone())
+        else {
+            return;
+        };
+
+        // ---- Geometry and view transform
+        let image_size = self
+            .upscaled
+            .as_ref()
+            .map(|image| [image.width(), image.height()])
+            .unwrap_or([0, 0]);
+        let fit = aspect_fit_rect(canvas_rect, image_size, CANVAS_PADDING);
+        let fit_scale = if image_size[0] > 0 && fit.width() > 0.0 {
+            fit.width() / image_size[0] as f32
+        } else {
+            1.0
+        };
+        // For tiny images "100%" can be smaller than "Fit".
+        let min_zoom = (1.0 / fit_scale).min(1.0);
+        let actual_zoom = (1.0 / fit_scale).clamp(min_zoom, MAX_ZOOM);
+
+        match view_action {
+            Some(ViewAction::Fit) => {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+                self.view_mode = ViewMode::Fit;
+            }
+            Some(ViewAction::Actual) => {
+                self.zoom = actual_zoom;
+                self.pan = Vec2::ZERO;
+                self.view_mode = ViewMode::Actual;
+            }
+            None => {}
+        }
+        if !self.zoom.is_finite() {
+            self.zoom = 1.0;
+        }
+        self.zoom = self.zoom.clamp(min_zoom, MAX_ZOOM);
+
+        let mut display_size = fit.size() * self.zoom;
+        self.pan = clamp_pan(self.pan, display_size, canvas_rect.size());
+        let mut image_rect = Rect::from_center_size(canvas_rect.center() + self.pan, display_size);
+
+        // ---- Scroll-wheel zoom (hover over the canvas)
+        if response.hovered() {
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                let factor = (scroll * 0.0015).exp();
+                self.zoom = (self.zoom * factor).clamp(min_zoom, MAX_ZOOM);
+                if (self.zoom - 1.0).abs() < 0.01 {
+                    self.view_mode = ViewMode::Fit;
+                } else if (self.zoom - actual_zoom).abs() < 0.01 {
+                    self.view_mode = ViewMode::Actual;
+                } else {
+                    self.view_mode = ViewMode::Custom;
+                }
+                display_size = fit.size() * self.zoom;
+                self.pan = clamp_pan(self.pan, display_size, canvas_rect.size());
+                image_rect =
+                    Rect::from_center_size(canvas_rect.center() + self.pan, display_size);
+            }
+        }
+
+        // ---- Drag divider / drag to pan
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.drag_mode = Some(if near_divider(image_rect, self.split, pos) {
+                    DragMode::Split
+                } else {
+                    DragMode::Pan
+                });
+            }
+        }
+        if response.dragged() {
+            let delta = response.drag_delta();
+            match self.drag_mode {
+                Some(DragMode::Split) => {
+                    self.split = split_ratio_after_drag(self.split, delta.x, image_rect.width());
+                }
+                Some(DragMode::Pan) | None => {
+                    self.pan += delta;
+                    self.pan = clamp_pan(self.pan, display_size, canvas_rect.size());
+                    image_rect =
+                        Rect::from_center_size(canvas_rect.center() + self.pan, display_size);
+                }
+            }
+        }
+        if response.drag_stopped() {
+            self.drag_mode = None;
+        }
+        if response.double_clicked() {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+            self.view_mode = ViewMode::Fit;
+        }
+
+        let divider_x = split_x(image_rect, self.split);
+        if response.hovered() {
+            if let Some(pos) = response.hover_pos() {
+                if near_divider(image_rect, self.split, pos) {
+                    ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                } else if self.zoom > min_zoom + 0.001 {
+                    ctx.set_cursor_icon(CursorIcon::Grab);
+                }
+            }
+        }
+
+        // ---- Paint: original on the left of the divider, upscaled on the right
+        let ratio = clamp_split(self.split);
+        painter.rect_filled(image_rect.expand(2.0), 4.0, BG_DROP);
+        if ratio > 0.0 {
+            let before_rect = Rect::from_min_max(
+                image_rect.min,
+                Pos2::new(divider_x, image_rect.max.y),
+            );
+            painter.image(before_tex.id(), before_rect, before_uv(ratio), Color32::WHITE);
+        }
+        if ratio < 1.0 {
+            let after_rect = Rect::from_min_max(
+                Pos2::new(divider_x, image_rect.min.y),
+                image_rect.max,
+            );
+            painter.image(after_tex.id(), after_rect, after_uv(ratio), Color32::WHITE);
+        }
+        painter.rect_stroke(image_rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Outside);
+
+        // ---- Divider line and handle
+        if ratio > 0.0 && ratio < 1.0 {
+            let top = image_rect.top().max(canvas_rect.top());
+            let bottom = image_rect.bottom().min(canvas_rect.bottom());
+            if bottom > top {
+                painter.line_segment(
+                    [Pos2::new(divider_x, top), Pos2::new(divider_x, bottom)],
+                    Stroke::new(4.0, Color32::from_rgba_unmultiplied(0, 0, 0, 110)),
+                );
+                painter.line_segment(
+                    [Pos2::new(divider_x, top), Pos2::new(divider_x, bottom)],
+                    Stroke::new(2.0, Color32::WHITE),
+                );
+            }
+            let handle_x = divider_x.clamp(
+                canvas_rect.left() + SPLIT_HANDLE_RADIUS + 2.0,
+                canvas_rect.right() - SPLIT_HANDLE_RADIUS - 2.0,
+            );
+            let handle_y = ((image_rect.top() + image_rect.bottom()) * 0.5).clamp(
+                canvas_rect.top() + SPLIT_HANDLE_RADIUS + 2.0,
+                canvas_rect.bottom() - SPLIT_HANDLE_RADIUS - 2.0,
+            );
+            let center = Pos2::new(handle_x, handle_y);
+            painter.circle_filled(center, SPLIT_HANDLE_RADIUS, ACCENT);
+            painter.circle_stroke(center, SPLIT_HANDLE_RADIUS, Stroke::new(1.5, Color32::WHITE));
+            painter.line_segment(
+                [
+                    center + Vec2::new(-3.5, -4.5),
+                    center + Vec2::new(-3.5, 4.5),
+                ],
+                Stroke::new(2.0, Color32::WHITE),
+            );
+            painter.line_segment(
+                [center + Vec2::new(3.5, -4.5), center + Vec2::new(3.5, 4.5)],
+                Stroke::new(2.0, Color32::WHITE),
+            );
+        }
+
+        // ---- Corner labels and hint
+        corner_label(
+            &painter,
+            Align2::LEFT_TOP,
+            canvas_rect.left_top() + Vec2::new(16.0, 14.0),
+            "Original",
+        );
+        corner_label(
+            &painter,
+            Align2::RIGHT_TOP,
+            canvas_rect.right_top() + Vec2::new(-16.0, 14.0),
+            "Upscaled",
+        );
+        painter.text(
+            canvas_rect.center_bottom() + Vec2::new(0.0, -16.0),
+            Align2::CENTER_BOTTOM,
+            "Drag the divider to compare · Scroll to zoom · Drag to pan · Double-click to fit",
+            FontId::proportional(11.0),
+            TEXT_FAINT,
+        );
+    }
+
+    fn paint_empty_state(
+        &self,
+        ctx: &Context,
+        painter: &Painter,
+        canvas_rect: Rect,
+        response: &egui::Response,
+    ) {
+        let size = Vec2::new(
+            (canvas_rect.width() - 120.0).clamp(240.0, 520.0),
+            (canvas_rect.height() - 160.0).clamp(180.0, 320.0),
+        );
+        let drop_zone = Rect::from_center_size(canvas_rect.center(), size);
+        let dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let zone_hover = response
+            .hover_pos()
+            .map(|pos| drop_zone.contains(pos))
+            .unwrap_or(false);
+        let highlight = dragging_files || zone_hover;
+
+        painter.rect_filled(drop_zone, 12.0, BG_DROP);
+        painter.rect_stroke(
+            drop_zone,
+            12.0,
+            Stroke::new(1.0, if highlight { ACCENT } else { BORDER }),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            drop_zone.center() - Vec2::new(0.0, 10.0),
+            Align2::CENTER_CENTER,
+            "Drop an image here or click Open Image",
+            FontId::proportional(15.0),
+            if highlight { TEXT } else { TEXT_MUTED },
+        );
+        painter.text(
+            drop_zone.center() + Vec2::new(0.0, 16.0),
+            Align2::CENTER_CENTER,
+            "PNG · JPEG · WebP · BMP · TIFF",
+            FontId::proportional(12.0),
+            TEXT_FAINT,
+        );
+    }
+}
+
+impl Drop for PixLiftApp {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(cmd_tx) = &self.cmd_tx {
+            let _ = cmd_tx.send(WorkerCmd::Shutdown);
+        }
+        drop(self.worker.take());
+    }
+}
+
+impl eframe::App for PixLiftApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_worker(&ctx);
+        self.handle_dropped_files(&ctx);
+
+        Panel::left("pixlift_sidebar")
+            .resizable(false)
+            .exact_size(SIDEBAR_WIDTH)
+            .show_separator_line(true)
+            .frame(
+                Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .inner_margin(Margin::symmetric(16, 16)),
+            )
+            .show(ui, |ui| self.sidebar(ui));
+
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(0)))
+            .show(ui, |ui| self.canvas(ui));
+
+        if self.running {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_CANVAS.to_normalized_gamma_f32()
+    }
+}
+
+// ----------------------------------------------------------- paint helpers
+
+fn configure_style(ctx: &Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|style| {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG_SIDEBAR;
+        visuals.window_fill = BG_SIDEBAR;
+        visuals.extreme_bg_color = Color32::from_rgb(0x10, 0x13, 0x18);
+        visuals.faint_bg_color = Color32::from_rgb(0x1C, 0x20, 0x29);
+        visuals.override_text_color = Some(TEXT);
+        visuals.selection.bg_fill = ACCENT.gamma_multiply(0.35);
+        visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        visuals.widgets.noninteractive.bg_fill = BG_SIDEBAR;
+        visuals.widgets.noninteractive.weak_bg_fill = BG_SIDEBAR;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MUTED);
+        visuals.widgets.inactive.bg_fill = BG_INPUT;
+        visuals.widgets.inactive.weak_bg_fill = BG_INPUT;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x26, 0x2B, 0x36);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x26, 0x2B, 0x36);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(0x2E, 0x34, 0x41);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2E, 0x34, 0x41);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+        visuals.widgets.open.bg_fill = BG_INPUT;
+        visuals.widgets.open.weak_bg_fill = BG_INPUT;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
+        style.visuals = visuals;
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(10.0, 6.0);
+        style.spacing.combo_width = 200.0;
+    });
+}
+
+fn flat_button(text: &str) -> Button<'static> {
+    Button::new(RichText::new(text).color(TEXT).size(13.0))
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(6.0)
+}
+
+fn accent_button(text: &str) -> Button<'static> {
+    Button::new(RichText::new(text).color(Color32::WHITE).size(13.0).strong())
+        .fill(ACCENT)
+        .stroke(Stroke::new(1.0, ACCENT))
+        .corner_radius(6.0)
+}
+
+fn section_title(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).color(TEXT_FAINT).size(10.5).strong());
+    ui.add_space(2.0);
+}
+
+/// Segmented selector. Returns `true` when the selected value changed.
+fn segmented(
+    ui: &mut Ui,
+    total_width: f32,
+    options: &[(u32, &str)],
+    selected: &mut u32,
+) -> bool {
+    let mut changed = false;
+    let count = options.len().max(1) as f32;
+    let gap = 4.0;
+    let button_width = ((total_width - gap * (count - 1.0)) / count).max(24.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (value, label) in options {
+            let is_selected = *selected == *value;
+            let text = RichText::new(*label)
+                .size(13.0)
+                .color(if is_selected { Color32::WHITE } else { TEXT });
+            let button = Button::new(text)
+                .fill(if is_selected { ACCENT } else { BG_INPUT })
+                .stroke(Stroke::new(1.0, if is_selected { ACCENT } else { BORDER }))
+                .corner_radius(6.0)
+                .min_size(Vec2::new(button_width, 30.0));
+            if ui.add(button).clicked() && !is_selected {
+                *selected = *value;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn uv_full() -> Rect {
+    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0))
+}
+
+/// True when `pos` is within the hit radius of the split divider.
+fn near_divider(image_rect: Rect, ratio: f32, pos: Pos2) -> bool {
+    if image_rect.width() <= 0.0 {
+        return false;
+    }
+    let ratio_distance =
+        (split_ratio_at_x(image_rect, pos.x) - clamp_split(ratio)).abs() * image_rect.width();
+    ratio_distance <= SPLIT_HIT_RADIUS
+        && pos.y >= image_rect.top() - 8.0
+        && pos.y <= image_rect.bottom() + 8.0
+}
+
+fn corner_label(painter: &Painter, anchor: Align2, pos: Pos2, text: &str) {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(11.0), TEXT);
+    let text_rect = anchor.anchor_size(pos, galley.size());
+    let pill = text_rect.expand2(Vec2::new(7.0, 4.0));
+    painter.rect_filled(pill, 5.0, Color32::from_rgba_unmultiplied(15, 17, 21, 200));
+    painter.galley(text_rect.min, galley, TEXT);
+}
+
+fn make_preview(image: &RgbaImage, max_side: usize) -> RgbaImage {
+    let (width, height) = preview_dimensions(image.width(), image.height(), max_side);
+    if width == image.width() && height == image.height() {
+        image.clone()
+    } else {
+        image::imageops::resize(image, width, height, FilterType::Triangle)
+    }
+}
+
+// ------------------------------------------------------------ file helpers
+
+fn pick_image_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tiff"])
+        .pick_file()
+}
+
+fn pick_model_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("ONNX model", &["onnx"])
+        .pick_file()
+}
+
+/// Find `*.onnx` files in `models/` (current directory and next to the exe).
+fn discover_models() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("models")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let beside_exe = exe_dir.join("models");
+            if !dirs.contains(&beside_exe) {
+                dirs.push(beside_exe);
+            }
+        }
+    }
+
+    let mut models = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+            })
+            .collect();
+        found.sort_by_key(|path| model_label(path).to_ascii_lowercase());
+        for path in found {
+            let file_name = path.file_name().map(|name| name.to_os_string());
+            if !models.iter().any(|existing: &PathBuf| existing.file_name().map(|n| n.to_os_string()) == file_name) {
+                models.push(path);
+            }
+        }
+    }
+    models.sort_by_key(|path| model_label(path).to_ascii_lowercase());
+    models
+}
+
+fn pick_default_model(models: &[PathBuf]) -> Option<PathBuf> {
+    models
+        .iter()
+        .find(|path| model_label(path).contains("general"))
+        .or_else(|| models.first())
+        .cloned()
+}
+
+fn auto_label(gpus: &[GpuAdapter], recommended_id: Option<i32>) -> String {
+    match recommended_id.and_then(|id| gpus.iter().find(|gpu| gpu.device_id == id)) {
+        Some(gpu) => format!(
+            "Auto (Recommended) — {} [#{}]",
+            gpu.name, gpu.device_id
+        ),
+        None => "Auto (Recommended)".to_string(),
+    }
+}
+
+fn device_choice_label(
+    choice: DeviceChoice,
+    gpus: &[GpuAdapter],
+    recommended_id: Option<i32>,
+) -> String {
+    match choice {
+        DeviceChoice::Auto => auto_label(gpus, recommended_id),
+        DeviceChoice::DirectMl(id) => gpus
+            .iter()
+            .find(|gpu| gpu.device_id == id)
+            .map(|gpu| format!("[#{}] {} ({} MB)", gpu.device_id, gpu.name, gpu.dedicated_vram_mb))
+            .unwrap_or_else(|| format!("[#{id}]")),
+        DeviceChoice::Cpu => "CPU Fallback".to_string(),
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+// ----------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn split_ratio_clamps_and_handles_non_finite() {
+        assert_eq!(clamp_split(-0.5), 0.0);
+        assert_eq!(clamp_split(0.0), 0.0);
+        assert_eq!(clamp_split(0.25), 0.25);
+        assert_eq!(clamp_split(1.0), 1.0);
+        assert_eq!(clamp_split(3.0), 1.0);
+        assert_eq!(clamp_split(f32::NAN), 0.5);
+        assert_eq!(clamp_split(f32::INFINITY), 0.5);
+    }
+
+    #[test]
+    fn split_x_and_ratio_conversion_round_trip() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 50.0), Pos2::new(500.0, 350.0));
+        assert!(approx(split_x(rect, 0.0), 100.0));
+        assert!(approx(split_x(rect, 0.5), 300.0));
+        assert!(approx(split_x(rect, 1.0), 500.0));
+        // Out-of-range ratios clamp to the image edges.
+        assert!(approx(split_x(rect, -2.0), 100.0));
+        assert!(approx(split_x(rect, 2.0), 500.0));
+
+        assert!(approx(split_ratio_at_x(rect, 300.0), 0.5));
+        assert_eq!(split_ratio_at_x(rect, 0.0), 0.0);
+        assert_eq!(split_ratio_at_x(rect, 900.0), 1.0);
+        // Zero-width image rect falls back to the middle.
+        let empty = Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(10.0, 40.0));
+        assert_eq!(split_ratio_at_x(empty, 10.0), 0.5);
+    }
+
+    #[test]
+    fn split_drag_moves_and_clamps() {
+        // Dragging 100 points right across a 400-point image adds 0.25.
+        assert!(approx(split_ratio_after_drag(0.5, 100.0, 400.0), 0.75));
+        assert!(approx(split_ratio_after_drag(0.5, -100.0, 400.0), 0.25));
+        // Far drags clamp to 0..=1.
+        assert_eq!(split_ratio_after_drag(0.5, 5000.0, 400.0), 1.0);
+        assert_eq!(split_ratio_after_drag(0.5, -5000.0, 400.0), 0.0);
+        // Invalid inputs never panic.
+        assert_eq!(split_ratio_after_drag(0.5, f32::NAN, 400.0), 0.5);
+        assert_eq!(split_ratio_after_drag(0.5, 50.0, 0.0), 0.5);
+        assert_eq!(split_ratio_after_drag(5.0, 0.0, 400.0), 1.0);
+    }
+
+    #[test]
+    fn split_uv_rects_cover_before_and_after_without_gap() {
+        let before = before_uv(0.25);
+        assert_eq!((before.min.x, before.min.y), (0.0, 0.0));
+        assert!(approx(before.max.x, 0.25));
+        assert_eq!(before.max.y, 1.0);
+
+        let after = after_uv(0.25);
+        assert!(approx(after.min.x, 0.25));
+        assert_eq!((after.min.y, after.max.x, after.max.y), (0.0, 1.0, 1.0));
+
+        // Clamped extremes.
+        assert_eq!(before_uv(-1.0).max.x, 0.0);
+        assert_eq!(before_uv(2.0).max.x, 1.0);
+        assert_eq!(after_uv(-1.0).min.x, 0.0);
+        assert_eq!(after_uv(2.0).min.x, 1.0);
+    }
+
+    #[test]
+    fn aspect_fit_stays_inside_canvas_and_keeps_aspect() {
+        let canvas = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 600.0));
+
+        // Landscape 400x100 with 20px padding: width limited to 760.
+        let wide = aspect_fit_rect(canvas, [400, 100], 20.0);
+        assert!(approx(wide.width(), 760.0));
+        assert!(approx(wide.height(), 190.0));
+        assert!(approx(wide.center().x, canvas.center().x));
+        assert!(approx(wide.center().y, canvas.center().y));
+        assert!(wide.min.x >= 20.0 && wide.max.x <= 780.0);
+        assert!(wide.min.y >= 20.0 && wide.max.y <= 580.0);
+
+        // Portrait 100x400 with 20px padding: height limited to 560.
+        let tall = aspect_fit_rect(canvas, [100, 400], 20.0);
+        assert!(approx(tall.height(), 560.0));
+        assert!(approx(tall.width(), 140.0));
+        assert!(approx(tall.center().x, canvas.center().x));
+        assert!(approx(tall.center().y, canvas.center().y));
+
+        // Square 3:4 image fills the padding box exactly in one dimension.
+        let square = aspect_fit_rect(canvas, [100, 100], 20.0);
+        assert!(approx(square.width(), 560.0));
+        assert!(approx(square.height(), 560.0));
+
+        // Zero-sized image gives an empty rect at the canvas center.
+        let empty = aspect_fit_rect(canvas, [0, 100], 20.0);
+        assert_eq!(empty.size(), Vec2::ZERO);
+        assert!(approx(empty.center().x, canvas.center().x));
+    }
+
+    #[test]
+    fn aspect_fit_never_exceeds_canvas_even_with_large_padding() {
+        let canvas = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        let rect = aspect_fit_rect(canvas, [16, 9], 500.0);
+        assert!(rect.width() <= canvas.width());
+        assert!(rect.height() <= canvas.height());
+        assert!(rect.width() > 0.0 && rect.height() > 0.0);
+    }
+
+    #[test]
+    fn default_output_name_uses_stem_and_scale() {
+        assert_eq!(
+            default_output_name(Some(Path::new("C:/photos/cat.PNG")), 4),
+            "cat_4x.png"
+        );
+        assert_eq!(
+            default_output_name(Some(Path::new("dir/photo.final.jpg")), 2),
+            "photo.final_2x.png"
+        );
+        assert_eq!(default_output_name(None, 2), "image_2x.png");
+        assert_eq!(default_output_name(Some(Path::new("")), 4), "image_4x.png");
+    }
+
+    #[test]
+    fn model_label_uses_file_stem() {
+        assert_eq!(
+            model_label(Path::new("models/realesr-general-x4v3.onnx")),
+            "realesr-general-x4v3"
+        );
+        assert_eq!(
+            model_label(Path::new("C:/models/realesr-animevideov3.onnx")),
+            "realesr-animevideov3"
+        );
+    }
+
+    #[test]
+    fn preview_dimensions_respect_texture_limit() {
+        // Already inside the limit: unchanged.
+        assert_eq!(preview_dimensions(800, 600, 4096), (800, 600));
+        assert_eq!(preview_dimensions(4096, 4096, 4096), (4096, 4096));
+        // Oversized landscape scales longest side to the limit.
+        let (w, h) = preview_dimensions(8000, 4000, 4096);
+        assert_eq!(w, 4096);
+        assert_eq!(h, 2048);
+        // Oversized portrait.
+        let (w, h) = preview_dimensions(1000, 5000, 2048);
+        assert_eq!(w, 410);
+        assert_eq!(h, 2048);
+        // Rounding never produces a zero side.
+        let (w, h) = preview_dimensions(10000, 1, 64);
+        assert_eq!(w, 64);
+        assert_eq!(h, 1);
+        // Zero-sized images stay zero.
+        assert_eq!(preview_dimensions(0, 0, 64), (0, 0));
+    }
+
+    #[test]
+    fn clamp_pan_limits_movement_to_image_edges() {
+        let canvas = Vec2::new(800.0, 600.0);
+        // Fit image (smaller than canvas): cannot pan.
+        assert_eq!(
+            clamp_pan(Vec2::new(50.0, -50.0), Vec2::new(400.0, 300.0), canvas),
+            Vec2::ZERO
+        );
+        // Zoomed image 1600x1200: can move 400 horizontally, 300 vertically.
+        assert_eq!(
+            clamp_pan(Vec2::new(1000.0, -1000.0), Vec2::new(1600.0, 1200.0), canvas),
+            Vec2::new(400.0, -300.0)
+        );
+        assert_eq!(
+            clamp_pan(Vec2::new(-100.0, 50.0), Vec2::new(1600.0, 1200.0), canvas),
+            Vec2::new(-100.0, 50.0)
+        );
+        // Non-finite pan is reset.
+        assert_eq!(
+            clamp_pan(Vec2::new(f32::NAN, f32::INFINITY), Vec2::new(1600.0, 1200.0), canvas),
+            Vec2::ZERO
+        );
+    }
+
+    #[test]
+    fn elapsed_formatting_is_seconds_with_two_decimals() {
+        assert_eq!(format_elapsed(Duration::from_millis(0)), "0.00 s");
+        assert_eq!(format_elapsed(Duration::from_millis(1420)), "1.42 s");
+        assert_eq!(format_elapsed(Duration::from_millis(12500)), "12.50 s");
+    }
+
+    #[test]
+    fn device_labels_keep_raw_adapter_ids_distinct() {
+        let gpus = vec![
+            GpuAdapter {
+                device_id: 0,
+                name: "NVIDIA GeForce RTX 5060 Laptop GPU".to_string(),
+                dedicated_vram_mb: 7899,
+                is_software: false,
+            },
+            GpuAdapter {
+                device_id: 2,
+                name: "NVIDIA GeForce RTX 5060 Laptop GPU".to_string(),
+                dedicated_vram_mb: 7899,
+                is_software: false,
+            },
+        ];
+        // Duplicate DXGI names stay distinguishable by their raw id.
+        assert_ne!(
+            device_choice_label(DeviceChoice::DirectMl(0), &gpus, Some(2)),
+            device_choice_label(DeviceChoice::DirectMl(2), &gpus, Some(2))
+        );
+        assert!(device_choice_label(DeviceChoice::DirectMl(2), &gpus, Some(2)).starts_with("[#2] "));
+        assert!(auto_label(&gpus, Some(2)).contains("[#2]"));
+        assert_eq!(auto_label(&[], None), "Auto (Recommended)");
+        assert_eq!(
+            device_choice_label(DeviceChoice::Cpu, &gpus, Some(2)),
+            "CPU Fallback"
+        );
+        assert_eq!(
+            device_choice_label(DeviceChoice::DirectMl(9), &gpus, Some(2)),
+            "[#9]"
+        );
+    }
+}

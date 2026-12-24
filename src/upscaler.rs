@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, Context, Result};
@@ -29,6 +30,15 @@ use crate::tiling::{plan_tiles, stitch_tile_rgb};
 
 /// Native upscale factor of the Real-ESRGAN models used by PixLift.
 pub const MODEL_SCALE: usize = 4;
+
+/// Result of a cancellable upscale.
+pub enum UpscaleOutcome {
+    /// The upscaled image, kept as RGBA pixels in memory for the GUI preview
+    /// and for saving to disk without re-reading a PNG.
+    Completed(RgbaImage),
+    /// The cancel flag was set before all tiles finished. No output was built.
+    Cancelled,
+}
 
 /// Device selection for inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +166,42 @@ impl Engine {
         overlap: usize,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<DynamicImage> {
+        // A flag that is never set keeps the original, non-cancellable behavior.
+        let never_cancel = AtomicBool::new(false);
+        self.upscale_dynamic(image, scale, tile_size, overlap, &never_cancel, progress)?
+            .ok_or_else(|| anyhow!("Upscaling was cancelled"))
+    }
+
+    /// Upscale `image` and return RGBA pixels in memory for the GUI.
+    ///
+    /// The cancel flag is checked before each tile. When it is set, the call
+    /// returns [`UpscaleOutcome::Cancelled`] without building an output image.
+    /// `progress` is called with `(tiles_done, tiles_total)` after each tile.
+    pub fn upscale_cancellable(
+        &mut self,
+        image: &DynamicImage,
+        scale: u32,
+        tile_size: usize,
+        overlap: usize,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<UpscaleOutcome> {
+        match self.upscale_dynamic(image, scale, tile_size, overlap, cancel, progress)? {
+            Some(image) => Ok(UpscaleOutcome::Completed(image.to_rgba8())),
+            None => Ok(UpscaleOutcome::Cancelled),
+        }
+    }
+
+    /// Shared implementation. Returns `Ok(None)` when cancelled.
+    fn upscale_dynamic(
+        &mut self,
+        image: &DynamicImage,
+        scale: u32,
+        tile_size: usize,
+        overlap: usize,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Option<DynamicImage>> {
         if scale != 2 && scale != 4 {
             return Err(anyhow!("Scale must be 2 or 4 (got {scale})"));
         }
@@ -167,9 +213,25 @@ impl Engine {
         if width == 0 || height == 0 {
             return Err(anyhow!("Input image has zero width or height"));
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
 
         let prepared = prepare_rgb_and_alpha(rgba.as_raw(), width, height);
-        let rgb4 = self.run_tiled(&prepared.rgb, width, height, tile_size, overlap, progress)?;
+        let Some(rgb4) = self.run_tiled(
+            &prepared.rgb,
+            width,
+            height,
+            tile_size,
+            overlap,
+            Some(cancel),
+            progress,
+        )? else {
+            return Ok(None);
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
 
         let out_w = width * scale;
         let out_h = height * scale;
@@ -192,16 +254,17 @@ impl Engine {
             let img = RgbaImage::from_raw(out_w as u32, out_h as u32, out).ok_or_else(|| {
                 anyhow!("Failed to build output RGBA image ({out_w}x{out_h})")
             })?;
-            Ok(DynamicImage::ImageRgba8(img))
+            Ok(Some(DynamicImage::ImageRgba8(img)))
         } else {
             let img = RgbImage::from_raw(out_w as u32, out_h as u32, final_rgb)
                 .ok_or_else(|| anyhow!("Failed to build output RGB image ({out_w}x{out_h})"))?;
-            Ok(DynamicImage::ImageRgb8(img))
+            Ok(Some(DynamicImage::ImageRgb8(img)))
         }
     }
 
     /// Run the model over the whole image tile by tile, returning a 4x RGB
-    /// buffer with overlap margins cropped away.
+    /// buffer with overlap margins cropped away. Returns `Ok(None)` when
+    /// cancelled between tiles.
     fn run_tiled(
         &mut self,
         rgb: &[u8],
@@ -209,8 +272,9 @@ impl Engine {
         height: usize,
         tile_size: usize,
         overlap: usize,
+        cancel: Option<&AtomicBool>,
         progress: &mut dyn FnMut(usize, usize),
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         let tiles = plan_tiles(width, height, tile_size, overlap);
         if tiles.is_empty() {
             return Err(anyhow!(
@@ -224,6 +288,9 @@ impl Engine {
         let total = tiles.len();
         progress(0, total);
         for (index, tile) in tiles.iter().enumerate() {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Ok(None);
+            }
             // Crop this tile from the source RGB buffer.
             let row_bytes = tile.width * 3;
             let mut tile_rgb = vec![0u8; row_bytes * tile.height];
@@ -253,7 +320,7 @@ impl Engine {
 
             progress(index + 1, total);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Run one tile through the model. `nchw` is a `[1, 3, height, width]`
@@ -511,37 +578,68 @@ fn unit_to_u8(value: f32) -> u8 {
 /// Save an image. PNG files use fast compression and no row filter; other
 /// formats use the `image` crate's default encoder for the file extension.
 pub fn save_image(image: &DynamicImage, path: &Path) -> Result<()> {
-    let is_png = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("png"))
-        .unwrap_or(false);
-
-    if is_png {
-        let file = File::create(path)
-            .with_context(|| format!("Failed to create output file '{}'", path.display()))?;
-        let mut writer = BufWriter::new(file);
-        let encoder = PngEncoder::new_with_quality(
-            &mut writer,
-            CompressionType::Fast,
-            PngFilterType::NoFilter,
-        );
-        encoder
-            .write_image(
-                image.as_bytes(),
-                image.width(),
-                image.height(),
-                ExtendedColorType::from(image.color()),
-            )
-            .map_err(|e| anyhow!("Failed to encode PNG '{}': {e}", path.display()))?;
-        writer
-            .flush()
-            .with_context(|| format!("Failed to flush output file '{}'", path.display()))?;
+    if is_png_path(path) {
+        write_png_fast(
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            ExtendedColorType::from(image.color()),
+            path,
+        )
     } else {
         image
             .save(path)
-            .with_context(|| format!("Failed to save output image '{}'", path.display()))?;
+            .with_context(|| format!("Failed to save output image '{}'", path.display()))
     }
+}
+
+/// Save full-resolution RGBA pixels kept in memory (the GUI's Save As).
+/// PNG files use fast compression and no row filter; other formats use the
+/// `image` crate's default encoder for the file extension.
+pub fn save_rgba_image(image: &RgbaImage, path: &Path) -> Result<()> {
+    if is_png_path(path) {
+        write_png_fast(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            ExtendedColorType::Rgba8,
+            path,
+        )
+    } else {
+        DynamicImage::ImageRgba8(image.clone())
+            .save(path)
+            .with_context(|| format!("Failed to save output image '{}'", path.display()))
+    }
+}
+
+fn is_png_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false)
+}
+
+fn write_png_fast(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    color_type: ExtendedColorType,
+    path: &Path,
+) -> Result<()> {
+    let file = File::create(path)
+        .with_context(|| format!("Failed to create output file '{}'", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    let encoder = PngEncoder::new_with_quality(
+        &mut writer,
+        CompressionType::Fast,
+        PngFilterType::NoFilter,
+    );
+    encoder
+        .write_image(bytes, width, height, color_type)
+        .map_err(|e| anyhow!("Failed to encode PNG '{}': {e}", path.display()))?;
+    writer
+        .flush()
+        .with_context(|| format!("Failed to flush output file '{}'", path.display()))?;
     Ok(())
 }
 
