@@ -435,4 +435,43 @@ mod tests {
         // Correct call succeeds.
         assert!(stitch_tile_rgb(&mut dst, 64, 64, &tile, &tile_px, 64, 64, 4).is_ok());
     }
+
+    #[test]
+    fn stitching_handles_scale_2_and_scale_4() {
+        for &scale in &[2usize, 4] {
+            let (w, h, tile_size, overlap) = (37usize, 23usize, 16usize, 4usize);
+            let tiles = plan_tiles(w, h, tile_size, overlap);
+            let out_w = w * scale;
+            let out_h = h * scale;
+            let mut dst = vec![0u8; out_w * out_h * 3];
+            let expected_pixel = |gx: usize, gy: usize| -> [u8; 3] {
+                [(gx % 251) as u8, (gy % 251) as u8, ((gx * 3 + gy * 7) % 251) as u8]
+            };
+            for tile in &tiles {
+                let tw = tile.width * scale;
+                let th = tile.height * scale;
+                let mut tile_px = vec![0xEEu8; tw * th * 3];
+                let src_x = tile.crop_left * scale;
+                let src_y = tile.crop_top * scale;
+                let dst_x = tile.output_x(scale);
+                let dst_y = tile.output_y(scale);
+                for ly in 0..tile.keep_height() * scale {
+                    for lx in 0..tile.keep_width() * scale {
+                        let p = expected_pixel(dst_x + lx, dst_y + ly);
+                        let idx = ((src_y + ly) * tw + src_x + lx) * 3;
+                        tile_px[idx..idx + 3].copy_from_slice(&p);
+                    }
+                }
+                stitch_tile_rgb(&mut dst, out_w, out_h, tile, &tile_px, tw, th, scale)
+                    .expect("stitch ok");
+            }
+            for gy in 0..out_h {
+                for gx in 0..out_w {
+                    let idx = (gy * out_w + gx) * 3;
+                    assert_eq!(&dst[idx..idx + 3], &expected_pixel(gx, gy));
+                }
+            }
+        }
+    }
 }
+

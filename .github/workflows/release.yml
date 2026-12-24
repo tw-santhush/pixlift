@@ -17,8 +17,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - name: cargo test
         run: cargo test
-      - name: cargo build --release
-        run: cargo build --release
+      - name: cargo build --release --bins
+        run: cargo build --release --bins
       - name: Stage portable folder
         shell: powershell
         run: |
@@ -26,6 +26,7 @@ jobs:
           $dist = "dist\pixlift"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item "target\release\pixlift.exe" $dist
+          Copy-Item "target\release\pixlift-cli.exe" $dist
           Get-ChildItem "target\release\*.dll" | ForEach-Object { Copy-Item $_.FullName $dist }
           Copy-Item "README.md" $dist
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" $dist }

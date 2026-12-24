@@ -52,6 +52,12 @@ All models used by PixLift follow the same contract:
 - ONNX details: opset 17, dynamic H/W, 4x scale.
 - Model contract: `input` float32 `[batch, 3, height, width]` -> `output`
   float32 `[batch, 3, height_x4, width_x4]`.
+- Recommended for NVIDIA / AMD GPUs: FP16 weights
+  - File: `model_fp16.onnx` from the source repo, saved as
+    `models/realesr-animevideov3.onnx` (1,253,495 bytes).
+  - SHA256: `3e8ba0496441c428408c9b8f1192d956100095f4a978322aa93fcd630ce144c9`
+  - Direct download:
+    https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model_fp16.onnx
 
 ## Usage
 

@@ -52,21 +52,22 @@ micro-texture. For live-action clips, try `2x`, the `dn50` model, and
 ## CLI reference
 
 ```
-pixlift                     Open the desktop app (GUI)
-pixlift list-gpus [--json]
-pixlift check-ffmpeg
-pixlift upscale --input <path> --output <path> --model <onnx_path>
+pixlift-cli list-gpus [--json]
+pixlift-cli check-ffmpeg
+pixlift-cli upscale --input <path> --output <path> --model <onnx_path>
                 [--scale 2|4] [--tile 0|256] [--overlap 16] [--gpu <id|auto|cpu>]
                 [--strength 0..100] [--grain 0..12]
-pixlift upscale-video --input <path> --output <path> --model <onnx_path>
+pixlift-cli upscale-video --input <path> --output <path> --model <onnx_path>
                 [--scale 2|4] [--tile 0|256] [--overlap 16] [--gpu <id|auto|cpu>]
                 [--encoder auto|nvenc|hevc|x264] [--crf 18]
                 [--strength 0..100] [--grain 0..12]
-pixlift bench-video --input <path> --model <onnx_path>
+pixlift-cli bench-video --input <path> --model <onnx_path>
                 [--frames 10] [--scale 2|4] [--tile 0|256|512] [--overlap 16]
                 [--gpu <id|auto|cpu>]
-pixlift help
+pixlift-cli help
 ```
+
+`pixlift.exe` opens the GUI when double-clicked.
 
 `--tile 0` means Whole Frame (one DirectML call per frame).
 
@@ -79,7 +80,7 @@ Use PowerShell with the VS 2022 MSVC Build Tools. Do not use Git Bash: its
 Set-Location C:\projects\pixlift
 cargo check --all-targets
 cargo test
-cargo build --release
+cargo build --release --bins
 ```
 
 Requires Rust 1.92.0 or newer (stable-x86_64-pc-windows-msvc).

@@ -1013,20 +1013,69 @@ fn unpack_nchw_region_into(
     let src_plane = src_w * src_h;
     let (r_plane, rest) = data.split_at(src_plane);
     let (g_plane, b_plane) = rest.split_at(src_plane);
-    for y in 0..dst_h {
-        let src_off = y * src_w;
-        let r_row = &r_plane[src_off..src_off + dst_w];
-        let g_row = &g_plane[src_off..src_off + dst_w];
-        let b_row = &b_plane[src_off..src_off + dst_w];
-        let dst_off = y * dst_w * 3;
-        let out_row = &mut out[dst_off..dst_off + dst_w * 3];
-        for x in 0..dst_w {
-            let px = &mut out_row[x * 3..x * 3 + 3];
-            px[0] = unit_to_u8(r_row[x]);
-            px[1] = unit_to_u8(g_row[x]);
-            px[2] = unit_to_u8(b_row[x]);
+
+    let total_pixels = dst_w.saturating_mul(dst_h);
+    let threads = if total_pixels < 128 * 128 {
+        1usize
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(dst_h.max(1))
+    };
+
+    if threads <= 1 {
+        for y in 0..dst_h {
+            let src_off = y * src_w;
+            let r_row = &r_plane[src_off..src_off + dst_w];
+            let g_row = &g_plane[src_off..src_off + dst_w];
+            let b_row = &b_plane[src_off..src_off + dst_w];
+            let dst_off = y * dst_w * 3;
+            let out_row = &mut out[dst_off..dst_off + dst_w * 3];
+            for x in 0..dst_w {
+                let px = &mut out_row[x * 3..x * 3 + 3];
+                px[0] = unit_to_u8(r_row[x]);
+                px[1] = unit_to_u8(g_row[x]);
+                px[2] = unit_to_u8(b_row[x]);
+            }
         }
+        return;
     }
+
+    let rows_per_thread = (dst_h + threads - 1) / threads;
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let start_row = t * rows_per_thread;
+            if start_row >= dst_h {
+                break;
+            }
+            let end_row = ((t + 1) * rows_per_thread).min(dst_h);
+            let r_plane = r_plane;
+            let g_plane = g_plane;
+            let b_plane = b_plane;
+            let out_ptr = out.as_mut_ptr() as usize;
+            scope.spawn(move || {
+                for y in start_row..end_row {
+                    let src_off = y * src_w;
+                    let r_row = &r_plane[src_off..src_off + dst_w];
+                    let g_row = &g_plane[src_off..src_off + dst_w];
+                    let b_row = &b_plane[src_off..src_off + dst_w];
+                    let dst_off = y * dst_w * 3;
+                    // Safety: each thread owns a disjoint row range.
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(dst_off), dst_w * 3)
+                    };
+                    for x in 0..dst_w {
+                        let px = &mut out_slice[x * 3..x * 3 + 3];
+                        px[0] = unit_to_u8(r_row[x]);
+                        px[1] = unit_to_u8(g_row[x]);
+                        px[2] = unit_to_u8(b_row[x]);
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[inline(always)]
@@ -1309,4 +1358,44 @@ mod tests {
         unpack_nchw_region_into(&data, 8, 8, &mut out, 2, 1);
         assert_eq!(out, vec![0, 255, 0, (1.0f32 / 8.0 * 255.0).round() as u8, 255, 0]);
     }
+
+    #[test]
+    fn unpack_parallel_matches_naive_reference() {
+        // Odd dimensions large enough to trigger the threaded path.
+        let (w, h) = (131usize, 129usize);
+        let pixels = w * h;
+        let mut data = vec![0f32; pixels * 3];
+        for i in 0..pixels {
+            // Mix in-range, out-of-range, NaN and Inf values.
+            let v = match i % 5 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => -1.0,
+                3 => 2.0,
+                _ => (i as f32 * 0.0000137).sin().abs(),
+            };
+            data[i] = v;
+            data[pixels + i] = (i as f32 * 0.0000173).cos().abs();
+            data[2 * pixels + i] = (i as f32 * 0.0000191).sin().abs();
+        }
+
+        let got = unpack_nchw_rgb_clamped(&data, w, h);
+
+        // Naive single-threaded reference.
+        let mut expected = vec![0u8; pixels * 3];
+        let src_plane = pixels;
+        let r_plane = &data[0..src_plane];
+        let g_plane = &data[src_plane..2 * src_plane];
+        let b_plane = &data[2 * src_plane..3 * src_plane];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                expected[idx * 3] = (r_plane[idx].clamp(0.0, 1.0) * 255.0).round() as u8;
+                expected[idx * 3 + 1] = (g_plane[idx].clamp(0.0, 1.0) * 255.0).round() as u8;
+                expected[idx * 3 + 2] = (b_plane[idx].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        assert_eq!(got, expected);
+    }
 }
+
