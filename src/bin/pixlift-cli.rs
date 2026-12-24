@@ -1,4 +1,4 @@
-use pixlift::{gpu, upscaler, video};
+use pixlift::{downloader, gpu, upscaler, video};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -78,6 +78,9 @@ enum Command {
     Help,
     ListGpus { json: bool },
     CheckFfmpeg,
+    Models,
+    DownloadModel { name: String },
+    InstallFfmpeg,
     Upscale(UpscaleArgs),
     UpscaleVideo(VideoArgs),
     BenchVideo(BenchArgs),
@@ -141,6 +144,9 @@ fn main() -> ExitCode {
         }
         Command::ListGpus { json } => run_list_gpus(json),
         Command::CheckFfmpeg => run_check_ffmpeg(),
+        Command::Models => run_models(),
+        Command::DownloadModel { name } => run_download_model(&name),
+        Command::InstallFfmpeg => run_install_ffmpeg(),
         Command::Upscale(args) => run_upscale(args),
         Command::UpscaleVideo(args) => run_upscale_video(args),
         Command::BenchVideo(args) => run_bench_video(args),
@@ -170,6 +176,24 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             None => Ok(Command::CheckFfmpeg),
             Some(other) => Err(format!("Unexpected argument for check-ffmpeg: {other}")),
         },
+        "models" => {
+            if args.len() != 1 {
+                return Err(format!("Unexpected argument for models: {:?}", &args[1..]));
+            }
+            Ok(Command::Models)
+        }
+        "download-model" => {
+            if args.len() != 2 {
+                return Err("Usage: pixlift-cli download-model <general-fp16|general-dn50|anime-v3>".to_string());
+            }
+            Ok(Command::DownloadModel { name: args[1].clone() })
+        }
+        "install-ffmpeg" => {
+            if args.len() != 1 {
+                return Err(format!("Unexpected argument for install-ffmpeg: {:?}", &args[1..]));
+            }
+            Ok(Command::InstallFfmpeg)
+        }
         "upscale" => parse_upscale_args(&args[1..]).map(Command::Upscale),
         "upscale-video" => parse_video_args(&args[1..]).map(Command::UpscaleVideo),
         "bench-video" => parse_bench_args(&args[1..]).map(Command::BenchVideo),
@@ -637,6 +661,74 @@ fn run_check_ffmpeg() -> Result<()> {
     } else {
         println!("HEVC NVENC:  unavailable (hevc_nvenc self-test failed; Auto will use libx264 for outputs over 4096 px)");
     }
+    Ok(())
+}
+
+fn run_models() -> Result<()> {
+    for entry in downloader::MODEL_CATALOG {
+        let installed = downloader::is_model_installed(entry);
+        println!(
+            "{}  {}  {}",
+            if installed { "Installed" } else { "Missing   " },
+            entry.id,
+            entry.filename
+        );
+    }
+    Ok(())
+}
+
+fn run_download_model(name: &str) -> Result<()> {
+    let entry = downloader::MODEL_CATALOG
+        .iter()
+        .find(|e| e.id == name)
+        .ok_or_else(|| anyhow::anyhow!("Unknown model id: {name}"))?;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = downloader::download_model(entry, &cancel, |d, t| {
+        match t {
+            Some(total) if total > 0 => {
+                let pct = d as f64 / total as f64 * 100.0;
+                eprint!("\rDownloading {} ... {:.1}%", entry.filename, pct);
+            }
+            _ => {
+                eprint!("\rDownloading {} ... {} bytes", entry.filename, d);
+            }
+        }
+    });
+    eprintln!();
+    let result = match result {
+        Ok(v) => v,
+        Err(e) => return Err(anyhow::anyhow!("{e:?}")),
+    };
+    match result {
+        downloader::DownloadOutcome::Completed(path) => {
+            println!("Saved: {}", path.display());
+            Ok(())
+        }
+        downloader::DownloadOutcome::Cancelled => {
+            Err(anyhow::anyhow!("Download cancelled"))
+        }
+    }
+}
+
+fn run_install_ffmpeg() -> Result<()> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = downloader::install_ffmpeg(&cancel, |d, t| {
+        match t {
+            Some(total) if total > 0 => {
+                let pct = d as f64 / total as f64 * 100.0;
+                eprint!("\rDownloading FFmpeg ... {:.1}%", pct);
+            }
+            _ => {
+                eprint!("\rDownloading FFmpeg ... {} bytes", d);
+            }
+        }
+    });
+    eprintln!();
+    let dir = match result {
+        Ok(v) => v,
+        Err(e) => return Err(anyhow::anyhow!("{e:?}")),
+    };
+    println!("FFmpeg installed to: {}", dir.display());
     Ok(())
 }
 

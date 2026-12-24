@@ -159,13 +159,28 @@ pub fn select_ffprobe_candidate(
 /// sibling next to the resolved `ffmpeg` (matching version), then `PATH`,
 /// then the sidecar location.
 pub fn resolve_tools() -> Result<FfmpegTools> {
-    let ffmpeg = match find_on_path("ffmpeg") {
-        Some(path) => path,
-        None => ffmpeg_sidecar::paths::sidecar_path()
-            .ok()
-            .filter(|path| path.is_file())
-            .ok_or_else(|| missing_tool_error("ffmpeg"))?,
-    };
+    let mut ffmpeg_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            ffmpeg_candidates.push(dir.join("ffmpeg.exe"));
+            ffmpeg_candidates.push(dir.join("ffmpeg"));
+        }
+    }
+    if let Some(base) = crate::downloader::local_app_data() {
+        let dir = base.join("PixLift").join("bin");
+        ffmpeg_candidates.push(dir.join("ffmpeg.exe"));
+        ffmpeg_candidates.push(dir.join("ffmpeg"));
+    }
+    if let Some(path) = find_on_path("ffmpeg") {
+        ffmpeg_candidates.push(path);
+    }
+    if let Some(path) = ffmpeg_sidecar::paths::sidecar_path().ok().filter(|p| p.is_file()) {
+        ffmpeg_candidates.push(path);
+    }
+    let ffmpeg = ffmpeg_candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| missing_tool_error("ffmpeg"))?;
     let sibling = ffmpeg.parent().and_then(|dir| {
         executable_names("ffprobe")
             .into_iter()

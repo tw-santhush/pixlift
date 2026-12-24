@@ -17,6 +17,9 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 egui = "0.38"
 rfd = "0.16"
 ffmpeg-sidecar = { version = "2.7", default-features = false }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
 winresource = "0.1"

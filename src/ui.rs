@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -597,6 +598,24 @@ enum MediaMsg {
 
 /// Last successful save, shown in the sidebar status block: a compact
 /// `Saved to: <filename>` line with the full path on hover and a
+struct ModelMgrState {
+    active_id: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
+    progress_downloaded: u64,
+    progress_total: Option<u64>,
+    result: Option<Result<PathBuf, String>>,
+    error: Option<String>,
+}
+
+struct FfmpegInstallState {
+    active: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    progress_downloaded: u64,
+    progress_total: Option<u64>,
+    result: Option<Result<PathBuf, String>>,
+    error: Option<String>,
+}
+
 /// `Show in Explorer` button.
 #[derive(Clone)]
 struct SavedInfo {
@@ -618,6 +637,9 @@ pub struct PixLiftApp {
 
     models: Vec<PathBuf>,
     model: Option<PathBuf>,
+    show_model_manager: bool,
+    model_mgr: Arc<Mutex<ModelMgrState>>,
+    ffmpeg_install: Arc<Mutex<FfmpegInstallState>>,
 
     input_path: Option<PathBuf>,
     original: Option<Arc<RgbaImage>>,
@@ -737,6 +759,23 @@ impl PixLiftApp {
             device: saved_device,
             models,
             model,
+            show_model_manager: false,
+            model_mgr: Arc::new(Mutex::new(ModelMgrState {
+                active_id: None,
+                cancel: None,
+                progress_downloaded: 0,
+                progress_total: None,
+                result: None,
+                error: None,
+            })),
+            ffmpeg_install: Arc::new(Mutex::new(FfmpegInstallState {
+                active: false,
+                cancel: None,
+                progress_downloaded: 0,
+                progress_total: None,
+                result: None,
+                error: None,
+            })),
             input_path: None,
             original: None,
             original_tex: None,
@@ -1174,6 +1213,44 @@ impl PixLiftApp {
         }
     }
 
+    fn poll_downloads(&mut self, _ctx: &Context) {
+        // Model manager result handling.
+        let mut completed_model: Option<PathBuf> = None;
+        {
+            let mut st = self.model_mgr.lock().unwrap();
+            if let Some(result) = st.result.take() {
+                match result {
+                    Ok(path) => completed_model = Some(path),
+                    Err(_) => {}
+                }
+            }
+        }
+        if let Some(path) = completed_model {
+            self.refresh_models();
+            if self.model.is_none() {
+                self.model = Some(path.clone());
+            }
+            // auto-select downloaded if none selected
+            if !self.models.iter().any(|p| self.model.as_ref() == Some(p)) {
+                self.model = Some(path);
+            }
+        }
+
+        // FFmpeg install result handling.
+        let mut completed_ffmpeg: Option<PathBuf> = None;
+        {
+            let mut st = self.ffmpeg_install.lock().unwrap();
+            if let Some(result) = st.result.take() {
+                if let Ok(dir) = result {
+                    completed_ffmpeg = Some(dir);
+                }
+            }
+        }
+        if completed_ffmpeg.is_some() {
+            // Re-run check is implicit; nothing else needed.
+        }
+    }
+
     fn add_external_model(&mut self, path: PathBuf) {
         if !self.models.iter().any(|existing| existing == &path) {
             self.models.push(path.clone());
@@ -1181,6 +1258,144 @@ impl PixLiftApp {
         }
         self.model = Some(path);
         self.error = None;
+    }
+
+    fn refresh_models(&mut self) {
+        self.models = discover_models();
+        if self.model.is_none() {
+            self.model = pick_default_model(&self.models);
+        }
+    }
+
+    fn start_model_download(&mut self, ctx: &Context, id: &str) {
+        let Some(entry) = crate::downloader::MODEL_CATALOG.iter().find(|e| e.id == id) else {
+            return;
+        };
+        let id = entry.id.to_string();
+        let url = entry.url.to_string();
+        let sha = entry.sha256.to_string();
+        let filename = entry.filename.to_string();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = self.model_mgr.lock().unwrap();
+            st.active_id = Some(id.clone());
+            st.cancel = Some(cancel.clone());
+            st.progress_downloaded = 0;
+            st.progress_total = None;
+            st.result = None;
+            st.error = None;
+        }
+
+        let mgr = self.model_mgr.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dir = crate::downloader::models_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let dest = dir.join(&filename);
+            let part = dir.join(format!("{}.part", filename));
+            let _ = std::fs::remove_file(&part);
+            let cancel_clone = cancel.clone();
+            let mgr_progress = mgr.clone();
+            let result = crate::downloader::download_file(&url, &part, &cancel_clone, |d, t| {
+                let mut st = mgr_progress.lock().unwrap();
+                st.progress_downloaded = d;
+                st.progress_total = t;
+                ctx.request_repaint();
+            });
+            match result {
+                Err(crate::downloader::DownloadError::Cancelled) => {
+                    let mut st = mgr.lock().unwrap();
+                    st.result = Some(Err("Cancelled".to_string()));
+                    st.active_id = None;
+                    st.cancel = None;
+                }
+                Err(crate::downloader::DownloadError::Other(e)) => {
+                    let _ = std::fs::remove_file(&part);
+                    let mut st = mgr.lock().unwrap();
+                    st.error = Some(e);
+                    st.result = Some(Err("failed".to_string()));
+                    st.active_id = None;
+                    st.cancel = None;
+                }
+                Ok(r) => {
+                    if !crate::downloader::sha256_matches(&r.sha256, &sha) {
+                        let _ = std::fs::remove_file(&part);
+                        let mut st = mgr.lock().unwrap();
+                        st.error = Some(format!("SHA-256 mismatch: expected {}, got {}", sha, r.sha256));
+                        st.result = Some(Err("hash mismatch".to_string()));
+                        st.active_id = None;
+                        st.cancel = None;
+                    } else if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::fs::remove_file(&part);
+                        let mut st = mgr.lock().unwrap();
+                        st.result = Some(Err("Cancelled".to_string()));
+                        st.active_id = None;
+                        st.cancel = None;
+                    } else if std::fs::rename(&part, &dest).is_err() {
+                        let _ = std::fs::remove_file(&part);
+                        let mut st = mgr.lock().unwrap();
+                        st.error = Some("Failed to finalize download".to_string());
+                        st.result = Some(Err("rename failed".to_string()));
+                        st.active_id = None;
+                        st.cancel = None;
+                    } else {
+                        let mut st = mgr.lock().unwrap();
+                        st.result = Some(Ok(dest));
+                        st.active_id = None;
+                        st.cancel = None;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_ffmpeg_install(&mut self, ctx: &Context) {
+        {
+            let mut st = self.ffmpeg_install.lock().unwrap();
+            st.active = true;
+            st.cancel = Some(Arc::new(AtomicBool::new(false)));
+            st.progress_downloaded = 0;
+            st.progress_total = None;
+            st.result = None;
+            st.error = None;
+        }
+        let cancel = self.ffmpeg_install.lock().unwrap().cancel.clone().unwrap();
+        let state = self.ffmpeg_install.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let cancel_clone = cancel.clone();
+            let state_progress = state.clone();
+            let result = crate::downloader::install_ffmpeg(&cancel_clone, |d, t| {
+                let mut st = state_progress.lock().unwrap();
+                st.progress_downloaded = d;
+                st.progress_total = t;
+                ctx.request_repaint();
+            });
+            match result {
+                Ok(dir) => {
+                    let mut st = state.lock().unwrap();
+                    st.result = Some(Ok(dir));
+                    st.active = false;
+                    st.cancel = None;
+                }
+                Err(crate::downloader::DownloadError::Cancelled) => {
+                    let mut st = state.lock().unwrap();
+                    st.result = Some(Err("Cancelled".to_string()));
+                    st.active = false;
+                    st.cancel = None;
+                }
+                Err(crate::downloader::DownloadError::Other(e)) => {
+                    let mut st = state.lock().unwrap();
+                    st.error = Some(e);
+                    st.result = Some(Err("failed".to_string()));
+                    st.active = false;
+                    st.cancel = None;
+                }
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn start_upscale(&mut self, ctx: &Context) {
@@ -1472,6 +1687,50 @@ impl PixLiftApp {
         {
             if let Some(path) = pick_model_file() {
                 self.add_external_model(path);
+            }
+        }
+        if self.models.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("No models found. Download the recommended one:").color(TEXT_MUTED).size(11.0));
+            if ui
+                .add_enabled(!self.running, flat_button("Download Recommended (2.4 MB)").min_size(Vec2::new(full_w, 28.0)))
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.start_model_download(&ctx, "general-fp16");
+            }
+        }
+        ui.add_space(4.0);
+        if ui.button("Models…").clicked() {
+            self.show_model_manager = true;
+        }
+
+        // FFmpeg installer (shown only when FFmpeg is missing).
+        if crate::video::resolve_tools().is_err() {
+            ui.add_space(4.0);
+            let active = self.ffmpeg_install.lock().unwrap().active;
+            if active {
+                let (d, t) = {
+                    let st = self.ffmpeg_install.lock().unwrap();
+                    (st.progress_downloaded, st.progress_total)
+                };
+                let frac = match t { Some(t) if t > 0 => d as f32 / t as f32, _ => 0.0 };
+                ui.add(egui::ProgressBar::new(frac).show_percentage());
+                let cancel = self.ffmpeg_install.lock().unwrap().cancel.clone();
+                if let Some(c) = cancel {
+                    if ui.small_button("Cancel").clicked() {
+                        c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            } else {
+                let ctx = ui.ctx().clone();
+                if ui.add_enabled(true, flat_button("Install FFmpeg (~113 MB)").min_size(Vec2::new(full_w, 28.0))).clicked() {
+                    self.start_ffmpeg_install(&ctx);
+                }
+            }
+            let err = self.ffmpeg_install.lock().unwrap().error.clone();
+            if let Some(e) = err {
+                ui.label(RichText::new(e).color(Color32::from_rgb(220, 80, 80)).size(10.0));
             }
         }
 
@@ -2225,6 +2484,7 @@ impl eframe::App for PixLiftApp {
         let ctx = ui.ctx().clone();
         self.poll_worker(&ctx);
         self.poll_media(&ctx);
+        self.poll_downloads(&ctx);
         self.handle_dropped_files(&ctx);
 
         Panel::left("pixlift_sidebar")
@@ -2248,6 +2508,58 @@ impl eframe::App for PixLiftApp {
         CentralPanel::default()
             .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(0)))
             .show(ui, |ui| self.canvas(ui));
+
+        if self.show_model_manager {
+            let mut open = self.show_model_manager;
+            egui::Window::new("Model Manager")
+                .open(&mut open)
+                .show(&ctx, |ui| {
+                    ui.label(RichText::new("Download compact Real-ESRGAN ONNX models").color(TEXT).size(13.0).strong());
+                    ui.add_space(6.0);
+                    for entry in crate::downloader::MODEL_CATALOG {
+                        ui.group(|ui| {
+                            ui.label(RichText::new(entry.display_name).color(TEXT).size(12.0).strong());
+                            ui.label(RichText::new(entry.purpose).color(TEXT_MUTED).size(11.0));
+                            ui.label(RichText::new(format!("~{} MB", entry.size_bytes / 1_000_000)).color(TEXT_MUTED).size(11.0));
+                            let installed = crate::downloader::is_model_installed(entry);
+                            let active = {
+                                let st = self.model_mgr.lock().unwrap();
+                                st.active_id.as_deref() == Some(entry.id)
+                            };
+                            if installed {
+                                ui.label(RichText::new("Installed").color(ACCENT).size(11.0));
+                            } else if active {
+                                let (d, t) = {
+                                    let st = self.model_mgr.lock().unwrap();
+                                    (st.progress_downloaded, st.progress_total)
+                                };
+                                let frac = match t { Some(t) if t > 0 => d as f32 / t as f32, _ => 0.0 };
+                                ui.add(egui::ProgressBar::new(frac).show_percentage());
+                                let cancel = {
+                                    let st = self.model_mgr.lock().unwrap();
+                                    st.cancel.clone()
+                                };
+                                if let Some(c) = cancel {
+                                    if ui.small_button("Cancel").clicked() {
+                                        c.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                let ctx = ui.ctx().clone();
+                                if ui.small_button("Download").clicked() {
+                                    self.start_model_download(&ctx, entry.id);
+                                }
+                            }
+                            let err = self.model_mgr.lock().unwrap().error.clone();
+                            if let Some(e) = err {
+                                ui.label(RichText::new(e).color(Color32::from_rgb(220, 80, 80)).size(10.0));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+            self.show_model_manager = open;
+        }
 
         // Persist settings when they change (cheap comparison; file write
         // only on change).
@@ -2478,14 +2790,11 @@ fn pick_model_file() -> Option<PathBuf> {
 
 /// Find `*.onnx` files in `models/` (current directory and next to the exe).
 fn discover_models() -> Vec<PathBuf> {
-    let mut dirs = vec![PathBuf::from("models")];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let beside_exe = exe_dir.join("models");
-            if !dirs.contains(&beside_exe) {
-                dirs.push(beside_exe);
-            }
-        }
+    let mut dirs = crate::downloader::candidate_models_dirs();
+    // Ensure CWD models is included for cargo run.
+    let cwd_models = PathBuf::from("models");
+    if !dirs.contains(&cwd_models) {
+        dirs.push(cwd_models);
     }
 
     let mut models = Vec::new();

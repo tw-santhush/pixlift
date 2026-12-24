@@ -15,6 +15,8 @@ models.
   MP4/MOV tag.
 - Audio copy or AAC fallback depending on container and codec.
 - Live before/after split slider and video preview-time scrubber.
+- One-click Model Manager downloads and SHA-256-verifies compact ONNX models.
+- One-click FFmpeg installer downloads and verifies gyan.dev essentials build.
 - Realism controls (`Full AI`, `Clean`, `Natural` blend + subtle grain) to
   avoid waxy, over-processed footage.
 

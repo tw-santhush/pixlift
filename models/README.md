@@ -25,6 +25,7 @@ All models used by PixLift follow the same contract:
 
 - File: `onnx/model_fp16.onnx` from the source repo, saved as
   `models/realesr-general-x4v3-fp16.onnx` (about 2.3 MiB, 2,444,980 bytes).
+- SHA-256: `19e86172c2f4345a40ac5b3467bcaa6702623d24f3defdf9feceb7a070f28288`
 - The weights are stored in FP16 for faster DirectML inference, while the
   input and output tensors stay float32. It is a drop-in replacement: no code
   changes are needed, and it follows the same model contract below.

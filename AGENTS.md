@@ -85,6 +85,7 @@ Phase 1 uses only `ort`, `windows`, `image`, `anyhow`, `serde`, and `serde_json`
 - `src/tiling.rs` — pure-Rust overlapping tile planner + seamless stitcher.
 - `src/upscaler.rs` — `ort` ONNX session, NCHW RGB preprocessing, 4x inference (Whole Frame or padded static tiles), reusable buffers, clamping, 2x Lanczos downsample for still images, alpha-channel edge-bleed and resize; plus the RGB-only 4x frame path `upscale_rgb_model_scale_into`, `FrameTimings`, and the fast pack/unpack helpers for video/benchmarks.
 - `src/video.rs` — (Phase 3/3.2) FFmpeg discovery, ffprobe metadata, encoder selection + NVENC self-test, audio copy/AAC fallback, zero-temp-file raw rgb24 pipe at 4x with FFmpeg `scale` filter for 2x output, threaded decode/infer/encode pipeline, single preview frame extraction, and `bench_video`.
+- `src/downloader.rs` — (Phase 6) pure-Rust download engine: model catalog, SHA-256 streaming downloads, cancel, atomic rename, and one-click FFmpeg installer. Uses `ureq 3` with `native-tls` via an explicit `Agent` (top-level `ureq::get` does not pick up `native-tls`).
 - `src/ui.rs` — (Phase 2/3/3.2) minimalist dark `egui` interface with GPU dropdown, before/after split slider, video mode (preview frame + streaming video upscale), tile dropdown with Whole Frame, and inline running progress strip.
 - `src/main.rs` — CLI entrypoint (`list-gpus`, `check-ffmpeg`, `upscale`, `upscale-video`, `bench-video`, `help`); with no arguments it launches the GUI via `eframe::run_native` (1180x760, min 900x600, title `PixLift`).
 
