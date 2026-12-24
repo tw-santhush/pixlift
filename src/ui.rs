@@ -299,6 +299,9 @@ struct VideoDone {
     elapsed: Duration,
     encoder_label: String,
     device_label: String,
+    out_w: u32,
+    out_h: u32,
+    scale: u32,
 }
 
 enum WorkerMsg {
@@ -522,6 +525,9 @@ fn spawn_worker(
                                 elapsed: result.elapsed,
                                 encoder_label: encoder_label.unwrap_or_default(),
                                 device_label: device_label.clone(),
+                                out_w: request.video.width.saturating_mul(request.scale),
+                                out_h: request.video.height.saturating_mul(request.scale),
+                                scale: request.scale,
                             }))
                         }
                         Ok(video::VideoOutcome::Cancelled) => WorkerMsg::VideoCancelled,
@@ -578,6 +584,18 @@ enum MediaMsg {
     },
 }
 
+/// Last successful save, shown in the sidebar status block: a compact
+/// `Saved to: <filename>` line with the full path on hover and a
+/// `Show in Explorer` button.
+#[derive(Clone)]
+struct SavedInfo {
+    path: PathBuf,
+    /// Extra detail, for example `240 frames (HEVC NVENC)` for videos.
+    detail: Option<String>,
+    /// Final output dimensions and scale for video exports.
+    output_size: Option<(u32, u32, u32)>,
+}
+
 pub struct PixLiftApp {
     cmd_tx: Option<Sender<WorkerCmd>>,
     msg_rx: Receiver<WorkerMsg>,
@@ -631,7 +649,7 @@ pub struct PixLiftApp {
     hevc_nvenc_ok: Option<bool>,
 
     error: Option<String>,
-    saved_note: Option<String>,
+    saved: Option<SavedInfo>,
 
     split: f32,
     zoom: f32,
@@ -707,7 +725,7 @@ impl PixLiftApp {
             nvenc_ok: None,
             hevc_nvenc_ok: None,
             error: worker_error,
-            saved_note: None,
+            saved: None,
             split: 0.5,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -790,7 +808,7 @@ impl PixLiftApp {
                     self.last_elapsed = Some(result.elapsed);
                     self.finish_run();
                     self.error = None;
-                    self.saved_note = None;
+                    self.saved = None;
                     self.reset_view();
                 }
                 Ok(WorkerMsg::Finished(Err(message))) => {
@@ -828,12 +846,14 @@ impl PixLiftApp {
                 Ok(WorkerMsg::VideoFinished(Ok(done))) => {
                     self.last_elapsed = Some(done.elapsed);
                     self.device_label = Some(done.device_label);
-                    self.saved_note = Some(format!(
-                        "Saved {} frames ({}) to {}",
-                        done.frames,
-                        done.encoder_label,
-                        done.output_path.display()
-                    ));
+                    self.saved = Some(SavedInfo {
+                        path: done.output_path,
+                        detail: Some(format!(
+                            "{} frames ({})",
+                            done.frames, done.encoder_label
+                        )),
+                        output_size: Some((done.out_w, done.out_h, done.scale)),
+                    });
                     self.finish_run();
                     self.error = None;
                 }
@@ -948,7 +968,7 @@ impl PixLiftApp {
                 self.upscaled_tex = None;
                 self.last_elapsed = None;
                 self.error = None;
-                self.saved_note = None;
+                self.saved = None;
                 self.reset_view();
             }
             Err(error) => {
@@ -973,7 +993,7 @@ impl PixLiftApp {
         self.upscaled = None;
         self.upscaled_tex = None;
         self.last_elapsed = None;
-        self.saved_note = None;
+        self.saved = None;
         self.error = None;
         self.reset_view();
 
@@ -1039,7 +1059,7 @@ impl PixLiftApp {
         };
 
         self.error = None;
-        self.saved_note = None;
+        self.saved = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
@@ -1129,7 +1149,7 @@ impl PixLiftApp {
         };
 
         self.error = None;
-        self.saved_note = None;
+        self.saved = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
@@ -1188,7 +1208,11 @@ impl PixLiftApp {
         };
         match upscaler::save_rgba_image(image, &path) {
             Ok(()) => {
-                self.saved_note = Some(format!("Saved to {}", path.display()));
+                self.saved = Some(SavedInfo {
+                    path,
+                    detail: None,
+                    output_size: None,
+                });
                 self.error = None;
             }
             Err(error) => {
@@ -1249,7 +1273,7 @@ impl PixLiftApp {
                 .size(11.0),
         );
 
-        ui.add_space(16.0);
+        ui.add_space(8.0);
 
         // ---- Model dropdown
         section_title(ui, "MODEL");
@@ -1291,7 +1315,7 @@ impl PixLiftApp {
             }
         }
 
-        ui.add_space(16.0);
+        ui.add_space(8.0);
 
         // ---- Scale segmented selector
         section_title(ui, "SCALE");
@@ -1320,7 +1344,7 @@ impl PixLiftApp {
             ui.label(RichText::new(line).color(TEXT_MUTED).size(11.0));
         }
 
-        ui.add_space(16.0);
+        ui.add_space(8.0);
 
         // ---- Tile size
         section_title(ui, "TILE SIZE");
@@ -1342,12 +1366,14 @@ impl PixLiftApp {
         };
         ui.label(RichText::new(tile_note).color(TEXT_FAINT).size(11.0));
 
-        ui.add_space(16.0);
+        ui.add_space(8.0);
 
-        // ---- Device dropdown
+        // ---- Device dropdown (short one-line text, full name on hover)
         section_title(ui, "DEVICE");
         let mut device = self.device;
-        let selected_device_text =
+        let selected_device_short =
+            device_choice_short_label(device, &self.gpus, self.recommended_id);
+        let selected_device_full =
             device_choice_label(device, &self.gpus, self.recommended_id);
         let auto_label = auto_label(&self.gpus, self.recommended_id);
         let gpu_entries: Vec<(DeviceChoice, String)> = self
@@ -1363,9 +1389,9 @@ impl PixLiftApp {
                 )
             })
             .collect();
-        ComboBox::from_id_salt("device_combo")
+        let device_combo = ComboBox::from_id_salt("device_combo")
             .width(full_w)
-            .selected_text(RichText::new(selected_device_text).color(TEXT).size(12.0))
+            .selected_text(RichText::new(selected_device_short).color(TEXT).size(12.0))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut device, DeviceChoice::Auto, auto_label);
                 for (choice, label) in gpu_entries {
@@ -1373,11 +1399,12 @@ impl PixLiftApp {
                 }
                 ui.selectable_value(&mut device, DeviceChoice::Cpu, "CPU Fallback");
             });
+        let _ = device_combo.response.on_hover_text(selected_device_full);
         self.device = device;
 
         // ---- Video-only settings
         if is_video {
-            ui.add_space(16.0);
+            ui.add_space(8.0);
             section_title(ui, "ENCODER");
             let mut encoder = self.video_encoder;
             let selected_encoder_text = encoder_choice_label(encoder);
@@ -1404,7 +1431,7 @@ impl PixLiftApp {
                 });
             self.video_encoder = encoder;
 
-            ui.add_space(16.0);
+            ui.add_space(8.0);
             section_title(ui, "QUALITY (CRF)");
             ui.scope(|ui| {
                 ui.spacing_mut().slider_width = (full_w - 64.0).max(60.0);
@@ -1417,9 +1444,11 @@ impl PixLiftApp {
             );
         }
 
-        ui.add_space(20.0);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
 
-        // ---- Actions
+        // ---- 4. Actions / Progress block (mutually exclusive)
         if self.running {
             // While a run is active, replace the action buttons with the
             // progress strip and Cancel button so nothing overlaps.
@@ -1429,7 +1458,7 @@ impl PixLiftApp {
             if ui
                 .add_enabled(
                     !self.cancelling,
-                    flat_button(label).min_size(Vec2::new(full_w, 30.0)),
+                    flat_button(label).min_size(Vec2::new(full_w, 32.0)),
                 )
                 .clicked()
             {
@@ -1442,7 +1471,7 @@ impl PixLiftApp {
                 if ui
                     .add_enabled(
                         can_upscale,
-                        flat_button("Preview Frame").min_size(Vec2::new(full_w, 34.0)),
+                        flat_button("Preview Frame").min_size(Vec2::new(full_w, 32.0)),
                     )
                     .clicked()
                 {
@@ -1452,7 +1481,7 @@ impl PixLiftApp {
                 if ui
                     .add_enabled(
                         can_upscale,
-                        accent_button("Upscale Video…").min_size(Vec2::new(full_w, 36.0)),
+                        accent_button("Upscale Video…").min_size(Vec2::new(full_w, 34.0)),
                     )
                     .clicked()
                 {
@@ -1461,7 +1490,7 @@ impl PixLiftApp {
             } else if ui
                 .add_enabled(
                     can_upscale,
-                    accent_button("Upscale").min_size(Vec2::new(full_w, 36.0)),
+                    accent_button("Upscale").min_size(Vec2::new(full_w, 34.0)),
                 )
                 .clicked()
             {
@@ -1481,76 +1510,123 @@ impl PixLiftApp {
                     self.save_as();
                 }
             }
-
-            if let Some(elapsed) = self.last_elapsed {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("Done in {}", format_elapsed(elapsed)))
-                        .color(TEXT_MUTED)
-                        .size(11.0),
-                );
-            }
         }
 
-        // ---- Bottom status strip (added bottom-up)
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if let Some(note) = &self.saved_note {
-                ui.label(RichText::new(note).color(TEXT_MUTED).size(11.0));
-                ui.add_space(6.0);
-            }
+        // ---- 5. Status / Result / Error block (always below the actions)
+        self.status_block(ui, full_w);
+    }
 
-            if let Some(error) = self.error.clone() {
-                Frame::new()
-                    .fill(ERROR_BG)
-                    .stroke(Stroke::new(1.0, ERROR_BORDER))
-                    .corner_radius(6.0)
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_max_width((full_w - 16.0).max(60.0));
-                        // Cap the banner height so a long FFmpeg error never
-                        // pushes the sidebar controls off-screen.
-                        ScrollArea::vertical()
-                            .id_salt("sidebar_error_scroll")
-                            .max_height(130.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(error.as_str()).color(ERROR_TEXT).size(12.0),
-                                );
-                            });
-                        ui.add_space(4.0);
-                        if ui
-                            .add(
-                                Button::new(RichText::new("Copy Error").color(TEXT).size(11.0))
-                                    .fill(BG_INPUT)
-                                    .stroke(Stroke::new(1.0, BORDER))
-                                    .corner_radius(4.0),
-                            )
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(error.clone());
-                        }
-                    });
-                ui.add_space(6.0);
-            }
+    /// Result / error summary shown below the action block in normal
+    /// top-down flow. It never uses bottom-up or manually positioned rects.
+    fn status_block(&mut self, ui: &mut Ui, full_w: f32) {
+        let has_result = self.saved.is_some()
+            || self.upscaled.is_some()
+            || self.last_elapsed.is_some();
 
-            if let Some(image) = &self.upscaled {
-                ui.label(
-                    RichText::new(format!(
-                        "{} × {} px · {}×",
-                        image.width(),
-                        image.height(),
-                        self.upscaled_scale
-                    ))
+        if let Some(error) = self.error.clone() {
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(ERROR_BG)
+                .stroke(Stroke::new(1.0, ERROR_BORDER))
+                .corner_radius(6.0)
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_max_width((full_w - 16.0).max(60.0));
+                    // Cap the banner height so a long FFmpeg error never
+                    // pushes the controls below off the sidebar.
+                    ScrollArea::vertical()
+                        .id_salt("sidebar_error_scroll")
+                        .max_height(130.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error.as_str()).color(ERROR_TEXT).size(12.0));
+                        });
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Copy Error").color(TEXT).size(11.0))
+                                .fill(BG_INPUT)
+                                .stroke(Stroke::new(1.0, BORDER))
+                                .corner_radius(4.0),
+                        )
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(error.clone());
+                    }
+                });
+        }
+
+        if !has_result {
+            return;
+        }
+
+        ui.add_space(8.0);
+
+        // Output dimensions + scale: video export size when a video was saved,
+        // otherwise the upscaled image size.
+        let output_dims = self
+            .saved
+            .as_ref()
+            .and_then(|saved| saved.output_size)
+            .or_else(|| {
+                self.upscaled
+                    .as_ref()
+                    .map(|image| (image.width(), image.height(), self.upscaled_scale))
+            });
+        if let Some((width, height, scale)) = output_dims {
+            ui.label(
+                RichText::new(format!("{width} × {height} px · {scale}×"))
                     .color(TEXT)
                     .size(12.0),
-                );
-                if let Some(device) = &self.device_label {
-                    ui.label(RichText::new(device).color(TEXT_FAINT).size(11.0));
-                }
-                ui.add_space(6.0);
+            );
+        }
+        if let Some(device) = &self.device_label {
+            ui.label(RichText::new(device).color(TEXT_FAINT).size(11.0));
+        }
+
+        if let Some(saved) = self.saved.clone() {
+            ui.add_space(4.0);
+            if let Some(detail) = &saved.detail {
+                ui.label(RichText::new(detail.as_str()).color(TEXT_MUTED).size(11.0));
             }
-        });
+            let full_path = saved.path.display().to_string();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                let _ = ui
+                    .label(
+                        RichText::new(format!("Saved to: {}", file_name(&saved.path)))
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    )
+                    .on_hover_text(full_path.clone());
+                if ui
+                    .add(
+                        Button::new(RichText::new("Show in Explorer").color(TEXT).size(10.5))
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(4.0),
+                    )
+                    .on_hover_text(full_path.as_str())
+                    .clicked()
+                {
+                    if let Err(error) = show_in_explorer(&saved.path) {
+                        self.error = Some(format!(
+                            "Failed to open Explorer for '{}': {error}",
+                            saved.path.display()
+                        ));
+                    }
+                }
+            });
+        }
+
+        if let Some(elapsed) = self.last_elapsed {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Done in {}", format_elapsed(elapsed)))
+                    .color(TEXT_FAINT)
+                    .size(11.0),
+            );
+        }
     }
 
     /// Inline progress strip shown in the Actions area while a run is active.
@@ -2005,9 +2081,10 @@ fn configure_style(ctx: &Context) {
         visuals.widgets.open.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
         visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
         style.visuals = visuals;
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(10.0, 6.0);
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.combo_width = 200.0;
+        style.spacing.interact_size.y = 26.0;
     });
 }
 
@@ -2234,6 +2311,72 @@ fn auto_label(gpus: &[GpuAdapter], recommended_id: Option<i32>) -> String {
         ),
         None => "Auto (Recommended)".to_string(),
     }
+}
+
+/// Compact GPU name for the closed Device dropdown: strips vendor words so
+/// `NVIDIA GeForce RTX 5060 Laptop GPU` becomes `RTX 5060`. The full adapter
+/// name stays available on hover.
+pub fn short_gpu_name(name: &str) -> String {
+    let mut short = name.to_string();
+    for token in [
+        "NVIDIA ",
+        "AMD ",
+        "Intel(R) ",
+        "GeForce ",
+        "Radeon(TM) ",
+        "Radeon ",
+        "(R)",
+        "(TM)",
+        " Laptop GPU",
+        " Graphics",
+    ] {
+        short = short.replace(token, "");
+    }
+    let short = short.trim();
+    if short.is_empty() {
+        name.trim().to_string()
+    } else {
+        short.to_string()
+    }
+}
+
+fn auto_short_label(gpus: &[GpuAdapter], recommended_id: Option<i32>) -> String {
+    match recommended_id.and_then(|id| gpus.iter().find(|gpu| gpu.device_id == id)) {
+        Some(gpu) => format!("Auto — {} [#{}]", short_gpu_name(&gpu.name), gpu.device_id),
+        None => "Auto — CPU".to_string(),
+    }
+}
+
+/// One-line closed Device dropdown label, for example
+/// `Auto — RTX 5060 [#2]`.
+fn device_choice_short_label(
+    choice: DeviceChoice,
+    gpus: &[GpuAdapter],
+    recommended_id: Option<i32>,
+) -> String {
+    match choice {
+        DeviceChoice::Auto => auto_short_label(gpus, recommended_id),
+        DeviceChoice::DirectMl(id) => gpus
+            .iter()
+            .find(|gpu| gpu.device_id == id)
+            .map(|gpu| format!("{} [#{}]", short_gpu_name(&gpu.name), gpu.device_id))
+            .unwrap_or_else(|| format!("[#{id}]")),
+        DeviceChoice::Cpu => "CPU Fallback".to_string(),
+    }
+}
+
+/// `explorer.exe` argument that reveals `path` in its folder:
+/// `/select,<path>`.
+pub fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,{}", path.display())
+}
+
+/// Open Windows Explorer with `path` selected.
+fn show_in_explorer(path: &Path) -> std::io::Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(explorer_select_arg(path))
+        .spawn()
+        .map(|_| ())
 }
 
 fn device_choice_label(
@@ -2623,6 +2766,40 @@ mod tests {
         assert_eq!(default_tile_for_vram(Some(4096)), 256);
         assert_eq!(default_tile_for_vram(Some(128)), 256);
         assert_eq!(default_tile_for_vram(None), 256);
+    }
+
+    #[test]
+    fn short_device_labels_fit_one_line_and_keep_full_names_separate() {
+        let gpus = vec![GpuAdapter {
+            device_id: 2,
+            name: "NVIDIA GeForce RTX 5060 Laptop GPU".to_string(),
+            dedicated_vram_mb: 7899,
+            is_software: false,
+        }];
+        assert_eq!(short_gpu_name("NVIDIA GeForce RTX 5060 Laptop GPU"), "RTX 5060");
+        assert_eq!(
+            device_choice_short_label(DeviceChoice::Auto, &gpus, Some(2)),
+            "Auto — RTX 5060 [#2]"
+        );
+        assert_eq!(
+            device_choice_short_label(DeviceChoice::DirectMl(2), &gpus, Some(2)),
+            "RTX 5060 [#2]"
+        );
+        assert_eq!(
+            device_choice_short_label(DeviceChoice::Cpu, &gpus, Some(2)),
+            "CPU Fallback"
+        );
+        assert_eq!(device_choice_short_label(DeviceChoice::Auto, &[], None), "Auto — CPU");
+        // The full label used for hover text still names the whole adapter.
+        assert!(auto_label(&gpus, Some(2)).contains("NVIDIA GeForce RTX 5060 Laptop GPU"));
+    }
+
+    #[test]
+    fn explorer_select_arg_uses_select_switch_with_full_path() {
+        assert_eq!(
+            explorer_select_arg(Path::new("C:/videos/out 4x.mp4")),
+            "/select,C:/videos/out 4x.mp4"
+        );
     }
 
     #[test]
