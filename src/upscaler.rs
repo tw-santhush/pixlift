@@ -40,6 +40,17 @@ pub enum UpscaleOutcome {
     Cancelled,
 }
 
+/// Result of a cancellable RGB-only upscale (video frames).
+///
+/// The buffer is interleaved RGB with `ceil(width * scale)` x
+/// `ceil(height * scale)` pixels (always exact for scale 2 and 4).
+pub enum UpscaleRgbOutcome {
+    /// The upscaled RGB frame, kept in memory for piping to FFmpeg.
+    Completed(Vec<u8>),
+    /// The cancel flag was set before all tiles finished. No output was built.
+    Cancelled,
+}
+
 /// Device selection for inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
@@ -190,6 +201,81 @@ impl Engine {
             Some(image) => Ok(UpscaleOutcome::Completed(image.to_rgba8())),
             None => Ok(UpscaleOutcome::Cancelled),
         }
+    }
+
+    /// Upscale a raw interleaved `rgb24` frame (no alpha channel) by `scale`
+    /// (2 or 4) using overlapping tiles.
+    ///
+    /// This is the fast path for video frames: it skips the alpha bleed and
+    /// the RGBA split/compose work, and reuses the same tile planner, model
+    /// call, and stitching helpers as [`Engine::upscale`]. The returned
+    /// buffer is interleaved `rgb24` at `width * scale` x `height * scale`.
+    ///
+    /// `on_tile` is called with `(tiles_done, tiles_total)` after each tile.
+    /// The cancel flag is checked before each tile. When it is set, the call
+    /// returns [`UpscaleRgbOutcome::Cancelled`] without building an output.
+    pub fn upscale_rgb_cancellable(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        scale: u32,
+        tile_size: usize,
+        overlap: usize,
+        cancel: &AtomicBool,
+        mut on_tile: impl FnMut(usize, usize),
+    ) -> Result<UpscaleRgbOutcome> {
+        if scale != 2 && scale != 4 {
+            return Err(anyhow!("Scale must be 2 or 4 (got {scale})"));
+        }
+        let width = width as usize;
+        let height = height as usize;
+        if width == 0 || height == 0 {
+            return Err(anyhow!("Input frame has zero width or height"));
+        }
+        let frame_bytes = width * height * 3;
+        if rgb.len() < frame_bytes {
+            return Err(anyhow!(
+                "RGB frame buffer is too small: got {} bytes, expected {frame_bytes} for {width}x{height}",
+                rgb.len()
+            ));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(UpscaleRgbOutcome::Cancelled);
+        }
+
+        // Same tiling, NCHW packing, clamping and stitching as images.
+        let Some(rgb4) = self.run_tiled(
+            &rgb[..frame_bytes],
+            width,
+            height,
+            tile_size,
+            overlap,
+            Some(cancel),
+            &mut on_tile,
+        )? else {
+            return Ok(UpscaleRgbOutcome::Cancelled);
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(UpscaleRgbOutcome::Cancelled);
+        }
+
+        let scale = scale as usize;
+        let out_w = width * scale;
+        let out_h = height * scale;
+        let final_rgb = if scale == 2 {
+            resize_rgb(
+                &rgb4,
+                width * MODEL_SCALE,
+                height * MODEL_SCALE,
+                out_w,
+                out_h,
+                FilterType::Lanczos3,
+            )
+        } else {
+            rgb4
+        };
+        Ok(UpscaleRgbOutcome::Completed(final_rgb))
     }
 
     /// Shared implementation. Returns `Ok(None)` when cancelled.

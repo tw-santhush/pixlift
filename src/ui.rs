@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use eframe::CreationContext;
 use egui::{
     Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, Context, CursorIcon, FontId,
-    Frame, Layout, Margin, Painter, Panel, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Frame, Layout, Margin, Painter, Panel, Pos2, Rect, RichText, Sense, Slider, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use image::imageops::FilterType;
@@ -29,6 +29,7 @@ use image::RgbaImage;
 
 use crate::gpu::{self, GpuAdapter};
 use crate::upscaler::{self, Device, Engine, UpscaleOutcome};
+use crate::video::{self, VideoEncoder, VideoInfo};
 
 // ----------------------------------------------------------------- palette
 
@@ -52,7 +53,10 @@ const SPLIT_HANDLE_RADIUS: f32 = 13.0;
 const SPLIT_HIT_RADIUS: f32 = 12.0;
 const DEFAULT_OVERLAP: usize = 16;
 const MAX_ZOOM: f32 = 16.0;
-const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "tiff"];
+const CRF_MIN: u32 = 14;
+const CRF_MAX: u32 = 28;
+const CRF_DEFAULT: u32 = 18;
 
 // --------------------------------------------------------- pure UI helpers
 
@@ -126,6 +130,48 @@ pub fn default_output_name(input_path: Option<&Path>, scale: u32) -> String {
     format!("{stem}_{scale}x.png")
 }
 
+/// Default "Upscale Video…" file name: `<stem>_<scale>x.mp4`.
+pub fn default_video_output_name(input_path: Option<&Path>, scale: u32) -> String {
+    let stem = input_path
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("video");
+    format!("{stem}_{scale}x.mp4")
+}
+
+/// Compact frame-rate label: `"30"` for integer rates, `"29.97"` otherwise.
+pub fn format_fps(fps: f64) -> String {
+    if !fps.is_finite() || fps <= 0.0 {
+        return "?".to_string();
+    }
+    let rounded = fps.round();
+    if (fps - rounded).abs() < 0.005 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{fps:.2}")
+    }
+}
+
+/// Sidebar metadata line for a video:
+/// `WxH · FPS · duration · audio yes/no`.
+pub fn video_meta_line(info: &VideoInfo) -> String {
+    let audio = match (&info.audio_codec, info.has_audio) {
+        (Some(codec), true) => format!("Audio: {}", codec.to_ascii_uppercase()),
+        (None, true) => "Audio: yes".to_string(),
+        (_, false) => "No audio".to_string(),
+    };
+    format!(
+        "{}×{} · {} fps · {} · {}",
+        info.width,
+        info.height,
+        format_fps(info.fps),
+        video::format_eta(info.duration_secs),
+        audio
+    )
+}
+
 /// Friendly model label from the `.onnx` file stem.
 pub fn model_label(path: &Path) -> String {
     path.file_stem()
@@ -195,8 +241,24 @@ struct UpscaleRequest {
     ctx: Context,
 }
 
+struct VideoRequest {
+    model_path: PathBuf,
+    device: DeviceChoice,
+    input_path: PathBuf,
+    output_path: PathBuf,
+    video: VideoInfo,
+    scale: u32,
+    tile: usize,
+    overlap: usize,
+    encoder: VideoEncoder,
+    crf: u32,
+    cancel: Arc<AtomicBool>,
+    ctx: Context,
+}
+
 enum WorkerCmd {
     Upscale(Box<UpscaleRequest>),
+    UpscaleVideo(Box<VideoRequest>),
     Shutdown,
 }
 
@@ -207,12 +269,66 @@ struct UpscaleResult {
     elapsed: Duration,
 }
 
+struct VideoDone {
+    output_path: PathBuf,
+    frames: u64,
+    elapsed: Duration,
+    encoder_label: String,
+    device_label: String,
+}
+
 enum WorkerMsg {
     Loading,
     DeviceLabel(String),
     Progress(usize, usize),
     Finished(Result<UpscaleResult, String>),
     Cancelled,
+    VideoStarted {
+        total_frames: u64,
+        encoder_label: String,
+    },
+    VideoProgress {
+        frame: u64,
+        total_frames: u64,
+        fps: f64,
+        eta_secs: Option<f64>,
+    },
+    VideoFinished(Result<VideoDone, String>),
+    VideoCancelled,
+}
+
+/// Load (or reuse) the cached engine for `(model_path, device)`.
+fn ensure_engine<'a>(
+    cached: &'a mut Option<(PathBuf, DeviceChoice, Engine)>,
+    model_path: &Path,
+    device: DeviceChoice,
+    msg_tx: &Sender<WorkerMsg>,
+    ctx: &Context,
+) -> std::result::Result<&'a mut Engine, String> {
+    let needs_load = match cached {
+        Some((path, cached_device, _)) => path != model_path || *cached_device != device,
+        None => true,
+    };
+    if needs_load {
+        let _ = msg_tx.send(WorkerMsg::Loading);
+        ctx.request_repaint();
+        match Engine::load(model_path, device.device()) {
+            Ok(engine) => {
+                *cached = Some((model_path.to_path_buf(), device, engine));
+            }
+            Err(error) => {
+                *cached = None;
+                return Err(format!(
+                    "Failed to load model '{}': {error:#}",
+                    model_path.display()
+                ));
+            }
+        }
+    }
+    cached
+        .as_mut()
+        .map(|(_, _, engine)| engine)
+        .ok_or_else(|| "No engine is loaded.".to_string())
 }
 
 /// Start the worker thread. It owns the cached [`Engine`].
@@ -223,6 +339,9 @@ fn spawn_worker(
     let builder = std::thread::Builder::new().name("pixlift-worker".to_string());
     builder.spawn(move || {
         let mut cached: Option<(PathBuf, DeviceChoice, Engine)> = None;
+        // Result of the h264_nvenc self-test, run at most once per worker.
+        let mut nvenc_ok: Option<bool> = None;
+
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 WorkerCmd::Shutdown => break,
@@ -236,41 +355,19 @@ fn spawn_worker(
                         continue;
                     }
 
-                    let needs_load = match &cached {
-                        Some((path, device, _)) => {
-                            *path != request.model_path || *device != request.device
+                    let engine = match ensure_engine(
+                        &mut cached,
+                        &request.model_path,
+                        request.device,
+                        &msg_tx,
+                        &ctx,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(message) => {
+                            let _ = msg_tx.send(WorkerMsg::Finished(Err(message)));
+                            ctx.request_repaint();
+                            continue;
                         }
-                        None => true,
-                    };
-                    if needs_load {
-                        let _ = msg_tx.send(WorkerMsg::Loading);
-                        ctx.request_repaint();
-                        match Engine::load(&request.model_path, request.device.device()) {
-                            Ok(engine) => {
-                                cached = Some((
-                                    request.model_path.clone(),
-                                    request.device,
-                                    engine,
-                                ));
-                            }
-                            Err(error) => {
-                                cached = None;
-                                let _ = msg_tx.send(WorkerMsg::Finished(Err(format!(
-                                    "Failed to load model '{}': {error:#}",
-                                    request.model_path.display()
-                                ))));
-                                ctx.request_repaint();
-                                continue;
-                            }
-                        }
-                    }
-
-                    let Some((_, _, engine)) = cached.as_mut() else {
-                        let _ = msg_tx.send(WorkerMsg::Finished(Err(
-                            "No engine is loaded.".to_string(),
-                        )));
-                        ctx.request_repaint();
-                        continue;
                     };
 
                     let _ = msg_tx.send(WorkerMsg::DeviceLabel(engine.device_label().to_string()));
@@ -311,6 +408,99 @@ fn spawn_worker(
                     let _ = msg_tx.send(message);
                     ctx.request_repaint();
                 }
+                WorkerCmd::UpscaleVideo(request) => {
+                    let request = *request;
+                    let ctx = request.ctx.clone();
+
+                    if request.cancel.load(Ordering::Relaxed) {
+                        let _ = msg_tx.send(WorkerMsg::VideoCancelled);
+                        ctx.request_repaint();
+                        continue;
+                    }
+
+                    let engine = match ensure_engine(
+                        &mut cached,
+                        &request.model_path,
+                        request.device,
+                        &msg_tx,
+                        &ctx,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(message) => {
+                            let _ = msg_tx.send(WorkerMsg::VideoFinished(Err(message)));
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    };
+                    let device_label = engine.device_label().to_string();
+                    let _ = msg_tx.send(WorkerMsg::DeviceLabel(device_label.clone()));
+                    ctx.request_repaint();
+
+                    let mut encoder_label: Option<String> = None;
+                    let outcome = (|| -> Result<video::VideoOutcome, String> {
+                        let tools = video::resolve_tools().map_err(|error| format!("{error:#}"))?;
+                        let resolved = match request.encoder {
+                            VideoEncoder::X264 => video::ResolvedEncoder::X264,
+                            choice => {
+                                let ok = *nvenc_ok
+                                    .get_or_insert_with(|| video::probe_nvenc(&tools.ffmpeg));
+                                video::resolve_encoder(choice, ok)
+                                    .map_err(|error| format!("{error:#}"))?
+                            }
+                        };
+                        encoder_label = Some(resolved.label().to_string());
+                        let _ = msg_tx.send(WorkerMsg::VideoStarted {
+                            total_frames: request.video.estimated_frames.unwrap_or(0),
+                            encoder_label: resolved.label().to_string(),
+                        });
+                        ctx.request_repaint();
+
+                        let progress_tx = msg_tx.clone();
+                        let progress_ctx = ctx.clone();
+                        let mut on_progress = |progress: video::VideoProgress| {
+                            let _ = progress_tx.send(WorkerMsg::VideoProgress {
+                                frame: progress.frame,
+                                total_frames: progress.total_frames.unwrap_or(0),
+                                fps: progress.fps,
+                                eta_secs: progress.eta_secs,
+                            });
+                            progress_ctx.request_repaint();
+                        };
+                        video::upscale_video(
+                            engine,
+                            &tools,
+                            &request.video,
+                            &request.input_path,
+                            &request.output_path,
+                            request.scale,
+                            request.tile,
+                            request.overlap,
+                            video::VideoEncodeSettings {
+                                encoder: resolved,
+                                crf: request.crf,
+                            },
+                            &request.cancel,
+                            &mut on_progress,
+                        )
+                        .map_err(|error| format!("Video upscaling failed: {error:#}"))
+                    })();
+
+                    let message = match outcome {
+                        Ok(video::VideoOutcome::Completed(result)) => {
+                            WorkerMsg::VideoFinished(Ok(VideoDone {
+                                output_path: result.output_path,
+                                frames: result.frames,
+                                elapsed: result.elapsed,
+                                encoder_label: encoder_label.unwrap_or_default(),
+                                device_label: device_label.clone(),
+                            }))
+                        }
+                        Ok(video::VideoOutcome::Cancelled) => WorkerMsg::VideoCancelled,
+                        Err(message) => WorkerMsg::VideoFinished(Err(message)),
+                    };
+                    let _ = msg_tx.send(message);
+                    ctx.request_repaint();
+                }
             }
         }
     })
@@ -342,6 +532,19 @@ enum ViewAction {
 enum DragMode {
     Split,
     Pan,
+}
+
+enum MediaMsg {
+    Loaded {
+        generation: u64,
+        path: PathBuf,
+        info: VideoInfo,
+        preview: RgbaImage,
+    },
+    Failed {
+        generation: u64,
+        error: String,
+    },
 }
 
 pub struct PixLiftApp {
@@ -378,6 +581,22 @@ pub struct PixLiftApp {
     last_elapsed: Option<Duration>,
     device_label: Option<String>,
 
+    // Video mode. `video` is `Some` once the video was probed and its preview
+    // frame is loaded into `original` / `original_tex`.
+    video: Option<VideoInfo>,
+    video_loading: Option<PathBuf>,
+    media_gen: u64,
+    media_tx: Sender<MediaMsg>,
+    media_rx: Receiver<MediaMsg>,
+    video_encoder: VideoEncoder,
+    crf: u32,
+    video_job_running: bool,
+    video_total: u64,
+    video_frame: u64,
+    video_fps: f64,
+    video_eta: Option<f64>,
+    video_encoder_label: Option<String>,
+
     error: Option<String>,
     saved_note: Option<String>,
 
@@ -399,6 +618,7 @@ impl PixLiftApp {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (msg_tx, msg_rx) = mpsc::channel::<WorkerMsg>();
+        let (media_tx, media_rx) = mpsc::channel::<MediaMsg>();
         let (cmd_tx, worker, worker_error) = match spawn_worker(cmd_rx, msg_tx) {
             Ok(handle) => (Some(cmd_tx), Some(handle), None),
             Err(error) => (
@@ -435,6 +655,19 @@ impl PixLiftApp {
             started: None,
             last_elapsed: None,
             device_label: None,
+            video: None,
+            video_loading: None,
+            media_gen: 0,
+            media_tx,
+            media_rx,
+            video_encoder: VideoEncoder::Auto,
+            crf: CRF_DEFAULT,
+            video_job_running: false,
+            video_total: 0,
+            video_frame: 0,
+            video_fps: 0.0,
+            video_eta: None,
+            video_encoder_label: None,
             error: worker_error,
             saved_note: None,
             split: 0.5,
@@ -446,6 +679,51 @@ impl PixLiftApp {
     }
 
     // ------------------------------------------------------- worker events
+
+    fn poll_media(&mut self, ctx: &Context) {
+        loop {
+            match self.media_rx.try_recv() {
+                Ok(MediaMsg::Loaded {
+                    generation,
+                    path,
+                    info,
+                    preview,
+                }) => {
+                    if generation != self.media_gen {
+                        continue;
+                    }
+                    self.video_loading = None;
+                    self.video = Some(info);
+                    let texture = self.texture_from_rgba(ctx, "original_preview", &preview);
+                    self.original_tex = Some(texture);
+                    self.original = Some(Arc::new(preview));
+                    self.input_path = Some(path);
+                    self.reset_view();
+                }
+                Ok(MediaMsg::Failed { generation, error }) => {
+                    if generation != self.media_gen {
+                        continue;
+                    }
+                    self.video_loading = None;
+                    self.video = None;
+                    self.original = None;
+                    self.original_tex = None;
+                    self.input_path = None;
+                    self.error = Some(error);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn reset_view(&mut self) {
+        self.split = 0.5;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.view_mode = ViewMode::Fit;
+        self.drag_mode = None;
+    }
 
     fn poll_worker(&mut self, ctx: &Context) {
         loop {
@@ -471,10 +749,7 @@ impl PixLiftApp {
                     self.finish_run();
                     self.error = None;
                     self.saved_note = None;
-                    self.split = 0.5;
-                    self.zoom = 1.0;
-                    self.pan = Vec2::ZERO;
-                    self.view_mode = ViewMode::Fit;
+                    self.reset_view();
                 }
                 Ok(WorkerMsg::Finished(Err(message))) => {
                     self.finish_run();
@@ -484,6 +759,48 @@ impl PixLiftApp {
                     self.finish_run();
                     self.progress_done = 0;
                     self.progress_total = 0;
+                }
+                Ok(WorkerMsg::VideoStarted {
+                    total_frames,
+                    encoder_label,
+                }) => {
+                    self.phase = Phase::Running;
+                    self.video_total = total_frames;
+                    self.video_frame = 0;
+                    self.video_fps = 0.0;
+                    self.video_eta = None;
+                    self.video_encoder_label = Some(encoder_label);
+                }
+                Ok(WorkerMsg::VideoProgress {
+                    frame,
+                    total_frames,
+                    fps,
+                    eta_secs,
+                }) => {
+                    self.phase = Phase::Running;
+                    self.video_frame = frame;
+                    self.video_total = total_frames;
+                    self.video_fps = fps;
+                    self.video_eta = eta_secs;
+                }
+                Ok(WorkerMsg::VideoFinished(Ok(done))) => {
+                    self.last_elapsed = Some(done.elapsed);
+                    self.device_label = Some(done.device_label);
+                    self.saved_note = Some(format!(
+                        "Saved {} frames ({}) to {}",
+                        done.frames,
+                        done.encoder_label,
+                        done.output_path.display()
+                    ));
+                    self.finish_run();
+                    self.error = None;
+                }
+                Ok(WorkerMsg::VideoFinished(Err(message))) => {
+                    self.finish_run();
+                    self.error = Some(message);
+                }
+                Ok(WorkerMsg::VideoCancelled) => {
+                    self.finish_run();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -503,6 +820,12 @@ impl PixLiftApp {
         self.phase = Phase::Idle;
         self.started = None;
         self.drag_mode = None;
+        self.video_job_running = false;
+        self.video_total = 0;
+        self.video_frame = 0;
+        self.video_fps = 0.0;
+        self.video_eta = None;
+        self.video_encoder_label = None;
     }
 
     fn texture_from_rgba(&self, ctx: &Context, name: &str, image: &RgbaImage) -> TextureHandle {
@@ -542,15 +865,37 @@ impl PixLiftApp {
                 .map(|ext| ext.to_ascii_lowercase());
             match extension.as_deref() {
                 Some("onnx") => self.add_external_model(path),
-                Some(ext) if IMAGE_EXTENSIONS.contains(&ext) || ext == "tiff" => {
-                    self.load_image(ctx, path)
-                }
+                Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => self.load_image(ctx, path),
+                _ if video::is_video_path(&path) => self.load_video_async(ctx, path),
                 _ => {}
             }
         }
     }
 
+    /// Open a file picked from the dialog: images load directly, videos are
+    /// probed on a background thread.
+    fn open_media(&mut self, ctx: &Context, path: PathBuf) {
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        match extension.as_deref() {
+            Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => self.load_image(ctx, path),
+            _ if video::is_video_path(&path) => self.load_video_async(ctx, path),
+            _ => {
+                self.error = Some(format!(
+                    "Unsupported file type: '{}'. Open an image (png, jpg, jpeg, webp, bmp, tiff) or a video (mp4, mkv, mov, webm, avi).",
+                    path.display()
+                ));
+            }
+        }
+    }
+
     fn load_image(&mut self, ctx: &Context, path: PathBuf) {
+        // Any pending video probe result is now stale.
+        self.media_gen = self.media_gen.wrapping_add(1);
+        self.video_loading = None;
+        self.video = None;
         match image::open(&path) {
             Ok(image) => {
                 let rgba = image.to_rgba8();
@@ -562,10 +907,7 @@ impl PixLiftApp {
                 self.last_elapsed = None;
                 self.error = None;
                 self.saved_note = None;
-                self.split = 0.5;
-                self.zoom = 1.0;
-                self.pan = Vec2::ZERO;
-                self.view_mode = ViewMode::Fit;
+                self.reset_view();
             }
             Err(error) => {
                 self.error = Some(format!(
@@ -573,6 +915,58 @@ impl PixLiftApp {
                     path.display()
                 ));
             }
+        }
+    }
+
+    /// Probe a video and extract its preview frame on a short-lived background
+    /// thread. Never blocks the UI thread.
+    fn load_video_async(&mut self, ctx: &Context, path: PathBuf) {
+        self.media_gen = self.media_gen.wrapping_add(1);
+        let generation = self.media_gen;
+        self.video = None;
+        self.video_loading = Some(path.clone());
+        self.input_path = Some(path.clone());
+        self.original = None;
+        self.original_tex = None;
+        self.upscaled = None;
+        self.upscaled_tex = None;
+        self.last_elapsed = None;
+        self.saved_note = None;
+        self.error = None;
+        self.reset_view();
+
+        let media_tx = self.media_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pixlift-media".to_string())
+            .spawn(move || {
+                let result = (|| -> Result<(VideoInfo, RgbaImage), String> {
+                    let tools = video::resolve_tools().map_err(|error| format!("{error:#}"))?;
+                    let info = video::probe_video(&tools, &path)
+                        .map_err(|error| format!("{error:#}"))?;
+                    let preview = video::extract_preview_frame(&tools, &path, &info)
+                        .map_err(|error| format!("{error:#}"))?;
+                    Ok((info, preview))
+                })();
+                match result {
+                    Ok((info, preview)) => {
+                        let _ = media_tx.send(MediaMsg::Loaded {
+                            generation,
+                            path: path.clone(),
+                            info,
+                            preview,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = media_tx.send(MediaMsg::Failed { generation, error });
+                    }
+                }
+                repaint_ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.video_loading = None;
+            self.input_path = None;
+            self.error = Some("Failed to start the video probe thread.".to_string());
         }
     }
 
@@ -602,6 +996,7 @@ impl PixLiftApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
+        self.video_job_running = false;
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
         self.progress_total = 0;
@@ -619,6 +1014,90 @@ impl PixLiftApp {
             ctx: ctx.clone(),
         };
         if cmd_tx.send(WorkerCmd::Upscale(Box::new(request))).is_err() {
+            self.finish_run();
+            self.error = Some("The background worker stopped unexpectedly.".to_string());
+        }
+    }
+
+    fn start_video_upscale(&mut self, ctx: &Context) {
+        let Some(info) = self.video.clone() else {
+            return;
+        };
+        let Some(input_path) = self.input_path.clone() else {
+            return;
+        };
+        let Some(model_path) = self.model.clone() else {
+            return;
+        };
+        if self.cmd_tx.is_none() {
+            self.error = Some("The background worker is not available.".to_string());
+            return;
+        }
+
+        // Ask for the output path first, then start streaming.
+        let file_name = default_video_output_name(Some(&input_path), self.scale);
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("MP4 video", &["mp4"])
+            .add_filter("MKV video", &["mkv"])
+            .add_filter("MOV video", &["mov"])
+            .set_file_name(file_name.as_str());
+        if let Some(parent) = input_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(output_path) = dialog.save_file() else {
+            return;
+        };
+        if let Err(error) = video::output_container(&output_path) {
+            self.error = Some(format!("{error:#}"));
+            return;
+        }
+        if output_path == input_path {
+            self.error = Some(
+                "Choose a different file name. The output cannot overwrite the input video."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(cmd_tx) = &self.cmd_tx else {
+            self.error = Some("The background worker is not available.".to_string());
+            return;
+        };
+
+        self.error = None;
+        self.saved_note = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancelling = false;
+        self.running = true;
+        self.video_job_running = true;
+        self.phase = Phase::LoadingModel;
+        self.progress_done = 0;
+        self.progress_total = 0;
+        self.video_total = info.estimated_frames.unwrap_or(0);
+        self.video_frame = 0;
+        self.video_fps = 0.0;
+        self.video_eta = None;
+        self.video_encoder_label = None;
+        self.started = Some(Instant::now());
+        self.last_elapsed = None;
+
+        let request = VideoRequest {
+            model_path,
+            device: self.device,
+            input_path,
+            output_path,
+            video: info,
+            scale: self.scale,
+            tile: self.tile,
+            overlap: self.overlap,
+            encoder: self.video_encoder,
+            crf: self.crf,
+            cancel: self.cancel.clone(),
+            ctx: ctx.clone(),
+        };
+        if cmd_tx.send(WorkerCmd::UpscaleVideo(Box::new(request))).is_err() {
             self.finish_run();
             self.error = Some("The background worker stopped unexpectedly.".to_string());
         }
@@ -662,36 +1141,48 @@ impl PixLiftApp {
         let ctx = ui.ctx().clone();
         let full_w = ui.available_width();
 
-        // ---- File section
-        section_title(ui, "IMAGE");
+        // ---- Media section
+        section_title(ui, "MEDIA");
         let open_enabled = !self.running;
         if ui
             .add_enabled(
                 open_enabled,
-                flat_button("Open Image").min_size(Vec2::new(full_w, 32.0)),
+                flat_button("Open Media…").min_size(Vec2::new(full_w, 32.0)),
             )
             .clicked()
         {
-            if let Some(path) = pick_image_file() {
-                self.load_image(&ctx, path);
+            if let Some(path) = pick_media_file() {
+                self.open_media(&ctx, path);
             }
         }
         ui.add_space(4.0);
-        match (&self.input_path, &self.original) {
-            (Some(path), Some(image)) => {
-                ui.label(RichText::new(file_name(path)).color(TEXT).size(13.0).strong());
-                ui.label(
-                    RichText::new(format!("{} × {} px", image.width(), image.height()))
-                        .color(TEXT_MUTED)
-                        .size(12.0),
-                );
-            }
-            _ => {
-                ui.label(RichText::new("No image loaded").color(TEXT_MUTED).size(12.0));
+        if let Some(path) = &self.video_loading {
+            ui.label(RichText::new(file_name(path)).color(TEXT).size(13.0).strong());
+            ui.label(RichText::new("Reading video…").color(TEXT_MUTED).size(12.0));
+        } else if let (Some(path), Some(info)) = (&self.input_path, &self.video) {
+            ui.label(RichText::new(file_name(path)).color(TEXT).size(13.0).strong());
+            ui.label(
+                RichText::new(video_meta_line(info))
+                    .color(TEXT_MUTED)
+                    .size(12.0),
+            );
+        } else {
+            match (&self.input_path, &self.original) {
+                (Some(path), Some(image)) => {
+                    ui.label(RichText::new(file_name(path)).color(TEXT).size(13.0).strong());
+                    ui.label(
+                        RichText::new(format!("{} × {} px", image.width(), image.height()))
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                }
+                _ => {
+                    ui.label(RichText::new("No media loaded").color(TEXT_MUTED).size(12.0));
+                }
             }
         }
         ui.label(
-            RichText::new("You can also drag & drop an image.")
+            RichText::new("You can also drag & drop an image or video.")
                 .color(TEXT_FAINT)
                 .size(11.0),
         );
@@ -799,11 +1290,65 @@ impl PixLiftApp {
             });
         self.device = device;
 
+        // ---- Video-only settings
+        let is_video = self.video.is_some();
+        if is_video {
+            ui.add_space(16.0);
+            section_title(ui, "ENCODER");
+            let mut encoder = self.video_encoder;
+            let selected_encoder_text = encoder_choice_label(encoder);
+            ComboBox::from_id_salt("encoder_combo")
+                .width(full_w)
+                .selected_text(RichText::new(selected_encoder_text).color(TEXT).size(13.0))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut encoder,
+                        VideoEncoder::Auto,
+                        "Auto (NVENC if available)",
+                    );
+                    ui.selectable_value(&mut encoder, VideoEncoder::Nvenc, "NVENC (h264_nvenc)");
+                    ui.selectable_value(&mut encoder, VideoEncoder::X264, "x264 (libx264)");
+                });
+            self.video_encoder = encoder;
+
+            ui.add_space(16.0);
+            section_title(ui, "QUALITY (CRF)");
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (full_w - 64.0).max(60.0);
+                ui.add(Slider::new(&mut self.crf, CRF_MIN..=CRF_MAX).show_value(true));
+            });
+            ui.label(
+                RichText::new("Lower is better quality · default 18")
+                    .color(TEXT_FAINT)
+                    .size(11.0),
+            );
+        }
+
         ui.add_space(20.0);
 
         // ---- Actions
         let can_upscale = !self.running && self.original.is_some() && self.model.is_some();
-        if ui
+        if is_video {
+            if ui
+                .add_enabled(
+                    can_upscale,
+                    flat_button("Preview Frame").min_size(Vec2::new(full_w, 34.0)),
+                )
+                .clicked()
+            {
+                self.start_upscale(&ctx);
+            }
+            ui.add_space(6.0);
+            if ui
+                .add_enabled(
+                    can_upscale,
+                    accent_button("Upscale Video…").min_size(Vec2::new(full_w, 36.0)),
+                )
+                .clicked()
+            {
+                self.start_video_upscale(&ctx);
+            }
+        } else if ui
             .add_enabled(
                 can_upscale,
                 accent_button("Upscale").min_size(Vec2::new(full_w, 36.0)),
@@ -828,16 +1373,18 @@ impl PixLiftApp {
             }
         }
 
-        ui.add_space(6.0);
-        let can_save = self.upscaled.is_some() && !self.running;
-        if ui
-            .add_enabled(
-                can_save,
-                flat_button("Save As…").min_size(Vec2::new(full_w, 30.0)),
-            )
-            .clicked()
-        {
-            self.save_as();
+        if !is_video {
+            ui.add_space(6.0);
+            let can_save = self.upscaled.is_some() && !self.running;
+            if ui
+                .add_enabled(
+                    can_save,
+                    flat_button("Save As…").min_size(Vec2::new(full_w, 30.0)),
+                )
+                .clicked()
+            {
+                self.save_as();
+            }
         }
 
         // ---- Bottom status strip (added bottom-up)
@@ -878,32 +1425,75 @@ impl PixLiftApp {
             }
 
             if self.running {
-                let fraction = if self.progress_total > 0 {
-                    self.progress_done as f32 / self.progress_total as f32
-                } else {
-                    0.0
-                };
-                let status_text = match self.phase {
-                    Phase::LoadingModel => "Loading model…".to_string(),
-                    _ if self.progress_total > 0 => format!(
-                        "Tile {} / {}",
-                        self.progress_done.min(self.progress_total),
-                        self.progress_total
-                    ),
-                    _ => "Starting…".to_string(),
-                };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(full_w)
-                        .fill(ACCENT),
-                );
-                ui.label(RichText::new(status_text).color(TEXT).size(12.0));
                 let elapsed = self.started.map(|s| s.elapsed()).unwrap_or_default();
-                ui.label(
-                    RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
-                        .color(TEXT_MUTED)
-                        .size(11.0),
-                );
+                if self.video_job_running {
+                    let total = self.video_total;
+                    let fraction = if total > 0 {
+                        (self.video_frame as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(full_w)
+                            .fill(ACCENT)
+                            .animate(self.phase == Phase::LoadingModel || self.video_frame == 0),
+                    );
+                    let status_text = match self.phase {
+                        Phase::LoadingModel => "Loading model…".to_string(),
+                        _ if self.video_frame == 0 => "Starting FFmpeg…".to_string(),
+                        _ if total > 0 => format!("Frame {} / {}", self.video_frame, total),
+                        _ => format!("Frame {}", self.video_frame),
+                    };
+                    ui.label(RichText::new(status_text).color(TEXT).size(12.0));
+                    if self.video_frame > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1} fps · ETA {}",
+                                self.video_fps,
+                                video::format_eta(self.video_eta)
+                            ))
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if let Some(label) = &self.video_encoder_label {
+                            encoder_badge(ui, label);
+                        }
+                        ui.label(
+                            RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
+                                .color(TEXT_MUTED)
+                                .size(11.0),
+                        );
+                    });
+                } else {
+                    let fraction = if self.progress_total > 0 {
+                        self.progress_done as f32 / self.progress_total as f32
+                    } else {
+                        0.0
+                    };
+                    let status_text = match self.phase {
+                        Phase::LoadingModel => "Loading model…".to_string(),
+                        _ if self.progress_total > 0 => format!(
+                            "Tile {} / {}",
+                            self.progress_done.min(self.progress_total),
+                            self.progress_total
+                        ),
+                        _ => "Starting…".to_string(),
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(full_w)
+                            .fill(ACCENT),
+                    );
+                    ui.label(RichText::new(status_text).color(TEXT).size(12.0));
+                    ui.label(
+                        RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    );
+                }
             } else if let Some(elapsed) = self.last_elapsed {
                 ui.label(
                     RichText::new(format!("Done in {}", format_elapsed(elapsed)))
@@ -1188,17 +1778,22 @@ impl PixLiftApp {
             Stroke::new(1.0, if highlight { ACCENT } else { BORDER }),
             StrokeKind::Inside,
         );
+        let heading = if self.video_loading.is_some() {
+            "Reading video…"
+        } else {
+            "Drop an image or video here or click Open Media"
+        };
         painter.text(
             drop_zone.center() - Vec2::new(0.0, 10.0),
             Align2::CENTER_CENTER,
-            "Drop an image here or click Open Image",
+            heading,
             FontId::proportional(15.0),
             if highlight { TEXT } else { TEXT_MUTED },
         );
         painter.text(
             drop_zone.center() + Vec2::new(0.0, 16.0),
             Align2::CENTER_CENTER,
-            "PNG · JPEG · WebP · BMP · TIFF",
+            "PNG · JPEG · WebP · BMP · TIFF · MP4 · MKV · MOV · WEBM · AVI",
             FontId::proportional(12.0),
             TEXT_FAINT,
         );
@@ -1219,6 +1814,7 @@ impl eframe::App for PixLiftApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_worker(&ctx);
+        self.poll_media(&ctx);
         self.handle_dropped_files(&ctx);
 
         Panel::left("pixlift_sidebar")
@@ -1372,10 +1968,37 @@ fn make_preview(image: &RgbaImage, max_side: usize) -> RgbaImage {
 
 // ------------------------------------------------------------ file helpers
 
-fn pick_image_file() -> Option<PathBuf> {
+fn pick_media_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
+        .add_filter(
+            "Media",
+            &[
+                "png", "jpg", "jpeg", "webp", "bmp", "tiff", "mp4", "mkv", "mov", "webm", "avi",
+            ],
+        )
         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tiff"])
+        .add_filter("Videos", &video::VIDEO_EXTENSIONS)
         .pick_file()
+}
+
+fn encoder_choice_label(encoder: VideoEncoder) -> String {
+    match encoder {
+        VideoEncoder::Auto => "Auto".to_string(),
+        VideoEncoder::Nvenc => "NVENC (h264_nvenc)".to_string(),
+        VideoEncoder::X264 => "x264 (libx264)".to_string(),
+    }
+}
+
+/// Small accent pill used for the video encoder badge.
+fn encoder_badge(ui: &mut Ui, text: &str) {
+    Frame::new()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(4.0)
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(ACCENT).size(11.0).strong());
+        });
 }
 
 fn pick_model_file() -> Option<PathBuf> {
@@ -1588,6 +2211,64 @@ mod tests {
         );
         assert_eq!(default_output_name(None, 2), "image_2x.png");
         assert_eq!(default_output_name(Some(Path::new("")), 4), "image_4x.png");
+    }
+
+    #[test]
+    fn default_video_output_name_uses_stem_scale_and_mp4() {
+        assert_eq!(
+            default_video_output_name(Some(Path::new("C:/clips/Cat.MP4")), 4),
+            "Cat_4x.mp4"
+        );
+        assert_eq!(
+            default_video_output_name(Some(Path::new("dir/my.clip.mkv")), 2),
+            "my.clip_2x.mp4"
+        );
+        assert_eq!(default_video_output_name(None, 2), "video_2x.mp4");
+        assert_eq!(default_video_output_name(Some(Path::new("")), 4), "video_4x.mp4");
+    }
+
+    #[test]
+    fn format_fps_shows_integers_and_two_decimals() {
+        assert_eq!(format_fps(30.0), "30");
+        assert_eq!(format_fps(60.0), "60");
+        assert_eq!(format_fps(24.0), "24");
+        assert_eq!(format_fps(29.97002997), "29.97");
+        assert_eq!(format_fps(23.976), "23.98");
+        assert_eq!(format_fps(0.0), "?");
+        assert_eq!(format_fps(f64::NAN), "?");
+    }
+
+    fn sample_video_info() -> VideoInfo {
+        VideoInfo {
+            width: 1920,
+            height: 1080,
+            r_frame_rate: "30000/1001".to_string(),
+            fps: 29.97002997002997,
+            duration_secs: Some(12.0),
+            estimated_frames: Some(360),
+            has_audio: true,
+            audio_codec: Some("aac".to_string()),
+        }
+    }
+
+    #[test]
+    fn video_meta_line_has_size_fps_duration_and_audio() {
+        let info = sample_video_info();
+        assert_eq!(video_meta_line(&info), "1920×1080 · 29.97 fps · 00:12 · Audio: AAC");
+
+        let silent = VideoInfo {
+            has_audio: false,
+            audio_codec: None,
+            duration_secs: None,
+            ..info.clone()
+        };
+        assert_eq!(video_meta_line(&silent), "1920×1080 · 29.97 fps · --:-- · No audio");
+
+        let audio_without_codec = VideoInfo {
+            audio_codec: None,
+            ..info
+        };
+        assert!(video_meta_line(&audio_without_codec).ends_with("· Audio: yes"));
     }
 
     #[test]

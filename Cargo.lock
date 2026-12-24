@@ -180,7 +180,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -1048,6 +1048,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "ffmpeg-sidecar"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc609f6f6aa68a90ffa65dad68032af672072919b7ce7021fa249cdceae9fda6"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
@@ -2475,6 +2484,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui",
+ "ffmpeg-sidecar",
  "image",
  "ort",
  "rfd",

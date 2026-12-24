@@ -2,30 +2,40 @@ mod gpu;
 mod tiling;
 mod ui;
 mod upscaler;
+mod video;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use upscaler::Device;
+use video::{ResolvedEncoder, VideoEncoder};
 
 const USAGE: &str = "\
-PixLift - fast native image upscaling with Real-ESRGAN ONNX models
+PixLift - fast native image and video upscaling with Real-ESRGAN ONNX models
 
 USAGE:
   pixlift                     Open the desktop app (GUI)
   pixlift list-gpus [--json]
+  pixlift check-ffmpeg
   pixlift upscale --input <path> --output <path> --model <onnx_path>
                   [--scale 2|4] [--tile 256] [--overlap 16] [--gpu <id|auto|cpu>]
+  pixlift upscale-video --input <path> --output <path> --model <onnx_path>
+                  [--scale 2|4] [--tile 256] [--overlap 16] [--gpu <id|auto|cpu>]
+                  [--encoder auto|nvenc|x264] [--crf 18]
   pixlift help
 
 COMMANDS:
   (no arguments) Open the desktop GUI
-  list-gpus   List DXGI adapters and mark the recommended dedicated GPU
-              (add --json for machine-readable output)
-  upscale     Upscale one image with a Real-ESRGAN 4x ONNX model
-  help        Show this help
+  list-gpus     List DXGI adapters and mark the recommended dedicated GPU
+                (add --json for machine-readable output)
+  check-ffmpeg  Show the resolved ffmpeg/ffprobe paths and versions, and
+                whether the h264_nvenc self-test passes
+  upscale       Upscale one image with a Real-ESRGAN 4x ONNX model
+  upscale-video Stream upscale a video (zero temp PNG files) and encode it
+  help          Show this help
 
 OPTIONS for upscale:
   --input <path>     Input image (png, jpeg, webp, bmp, tiff)
@@ -35,12 +45,25 @@ OPTIONS for upscale:
   --tile <pixels>    Model tile size (default: 256)
   --overlap <pixels> Tile overlap margin (default: 16)
   --gpu <id|auto|cpu> GPU adapter id from list-gpus, auto, or cpu (default: auto)
+
+OPTIONS for upscale-video:
+  --input <path>     Input video (mp4, mkv, mov, webm, avi)
+  --output <path>    Output video path (.mp4, .mkv, or .mov)
+  --model <onnx>     Path to the Real-ESRGAN .onnx model
+  --scale <2|4>      Output scale factor (default: 4)
+  --tile <pixels>    Model tile size (default: 256)
+  --overlap <pixels> Tile overlap margin (default: 16)
+  --gpu <id|auto|cpu> GPU adapter id from list-gpus, auto, or cpu (default: auto)
+  --encoder <auto|nvenc|x264> Video encoder (default: auto)
+  --crf <0..51>      Quality: lower is better (default: 18)
 ";
 
 enum Command {
     Help,
     ListGpus { json: bool },
+    CheckFfmpeg,
     Upscale(UpscaleArgs),
+    UpscaleVideo(VideoArgs),
 }
 
 struct UpscaleArgs {
@@ -51,6 +74,18 @@ struct UpscaleArgs {
     tile: usize,
     overlap: usize,
     gpu: Device,
+}
+
+struct VideoArgs {
+    input: PathBuf,
+    output: PathBuf,
+    model: PathBuf,
+    scale: u32,
+    tile: usize,
+    overlap: usize,
+    gpu: Device,
+    encoder: VideoEncoder,
+    crf: u32,
 }
 
 fn main() -> ExitCode {
@@ -79,7 +114,9 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::ListGpus { json } => run_list_gpus(json),
+        Command::CheckFfmpeg => run_check_ffmpeg(),
         Command::Upscale(args) => run_upscale(args),
+        Command::UpscaleVideo(args) => run_upscale_video(args),
     };
 
     match result {
@@ -120,7 +157,12 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             Some("--json") if args.len() == 2 => Ok(Command::ListGpus { json: true }),
             Some(other) => Err(format!("Unexpected argument for list-gpus: {other}")),
         },
+        "check-ffmpeg" => match args.get(1) {
+            None => Ok(Command::CheckFfmpeg),
+            Some(other) => Err(format!("Unexpected argument for check-ffmpeg: {other}")),
+        },
         "upscale" => parse_upscale_args(&args[1..]).map(Command::Upscale),
+        "upscale-video" => parse_video_args(&args[1..]).map(Command::UpscaleVideo),
         other => Err(format!("Unknown command: {other}")),
     }
 }
@@ -230,6 +272,157 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
     })
 }
 
+fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut model: Option<PathBuf> = None;
+    let mut scale: u32 = 4;
+    let mut tile: usize = 256;
+    let mut overlap: usize = 16;
+    let mut gpu: Device = Device::Auto;
+    let mut encoder: VideoEncoder = VideoEncoder::Auto;
+    let mut crf: u32 = 18;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-h" || arg == "--help" {
+            return Err("Use `pixlift help` to see usage.".to_string());
+        }
+
+        // Support both `--flag value` and `--flag=value`.
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let takes_value = matches!(
+            flag,
+            "--input"
+                | "--output"
+                | "--model"
+                | "--scale"
+                | "--tile"
+                | "--overlap"
+                | "--gpu"
+                | "--encoder"
+                | "--crf"
+        );
+        if !takes_value {
+            return Err(format!("Unknown argument: {arg}"));
+        }
+
+        let value = match inline_value {
+            Some(value) => value,
+            None => {
+                i += 1;
+                match args.get(i) {
+                    Some(value) => value.clone(),
+                    None => return Err(format!("Option {flag} needs a value")),
+                }
+            }
+        };
+
+        match flag {
+            "--input" => input = Some(PathBuf::from(value)),
+            "--output" => output = Some(PathBuf::from(value)),
+            "--model" => model = Some(PathBuf::from(value)),
+            "--scale" => {
+                scale = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --scale value: {value} (expected 2 or 4)"))?;
+                if scale != 2 && scale != 4 {
+                    return Err(format!("Invalid --scale value: {value} (expected 2 or 4)"));
+                }
+            }
+            "--tile" => {
+                tile = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --tile value: {value} (expected a positive integer)"))?;
+                if tile == 0 {
+                    return Err("--tile must be greater than 0".to_string());
+                }
+            }
+            "--overlap" => {
+                overlap = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --overlap value: {value} (expected a non-negative integer)"))?;
+            }
+            "--gpu" => {
+                gpu = match value.as_str() {
+                    "auto" => Device::Auto,
+                    "cpu" => Device::Cpu,
+                    other => match other.parse::<i32>() {
+                        Ok(id) if id >= 0 => Device::DirectMl(id),
+                        _ => {
+                            return Err(format!(
+                                "Invalid --gpu value: {other} (expected a GPU id from list-gpus, auto, or cpu)"
+                            ))
+                        }
+                    },
+                };
+            }
+            "--encoder" => {
+                encoder = match value.to_ascii_lowercase().as_str() {
+                    "auto" => VideoEncoder::Auto,
+                    "nvenc" => VideoEncoder::Nvenc,
+                    "x264" => VideoEncoder::X264,
+                    other => {
+                        return Err(format!(
+                            "Invalid --encoder value: {other} (expected auto, nvenc, or x264)"
+                        ))
+                    }
+                };
+            }
+            "--crf" => {
+                crf = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --crf value: {value} (expected 0..51)"))?;
+                if crf > 51 {
+                    return Err(format!("Invalid --crf value: {value} (expected 0..51)"));
+                }
+            }
+            _ => unreachable!("flag list and match arms are kept in sync"),
+        }
+        i += 1;
+    }
+
+    if overlap * 2 >= tile {
+        return Err(format!(
+            "--overlap ({overlap}) must be less than half of --tile ({tile})"
+        ));
+    }
+
+    let input = input.ok_or_else(|| "Missing required option --input".to_string())?;
+    let output = output.ok_or_else(|| "Missing required option --output".to_string())?;
+    let model = model.ok_or_else(|| "Missing required option --model".to_string())?;
+
+    Ok(VideoArgs {
+        input,
+        output,
+        model,
+        scale,
+        tile,
+        overlap,
+        gpu,
+        encoder,
+        crf,
+    })
+}
+
+fn run_check_ffmpeg() -> Result<()> {
+    let report = video::check_ffmpeg()?;
+    println!("FFmpeg:  {}", report.tools.ffmpeg.display());
+    println!("  {}", report.ffmpeg_version);
+    println!("FFprobe: {}", report.tools.ffprobe.display());
+    println!("  {}", report.ffprobe_version);
+    if report.nvenc_ok {
+        println!("NVENC:   available (h264_nvenc self-test passed)");
+    } else {
+        println!("NVENC:   unavailable (h264_nvenc self-test failed; Auto will use libx264)");
+    }
+    Ok(())
+}
+
 fn run_list_gpus(json: bool) -> Result<()> {
     let gpus = gpu::enumerate_gpus().context("Failed to enumerate DXGI adapters")?;
     let recommended = gpu::recommended_gpu(&gpus);
@@ -331,4 +524,116 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
     );
     println!("Done in {:.2}s", started.elapsed().as_secs_f64());
     Ok(())
+}
+
+fn run_upscale_video(args: VideoArgs) -> Result<()> {
+    let started = Instant::now();
+
+    if !args.input.is_file() {
+        return Err(anyhow::anyhow!(
+            "Input video not found: {}",
+            args.input.display()
+        ));
+    }
+    if !args.model.is_file() {
+        return Err(anyhow::anyhow!(
+            "Model file not found: {}",
+            args.model.display()
+        ));
+    }
+    video::output_container(&args.output)
+        .with_context(|| format!("Invalid --output path '{}'", args.output.display()))?;
+    if args.input == args.output {
+        return Err(anyhow::anyhow!(
+            "--output must be different from --input"
+        ));
+    }
+
+    let tools = video::resolve_tools().context("FFmpeg is required for video upscaling")?;
+    let info = video::probe_video(&tools, &args.input)?;
+    println!(
+        "Input:  {} ({}x{}, {} fps, {})",
+        args.input.display(),
+        info.width,
+        info.height,
+        info.r_frame_rate,
+        video::format_eta(info.duration_secs)
+    );
+    println!(
+        "Frames: {}",
+        info.estimated_frames
+            .map(|frames| frames.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    );
+    println!(
+        "Audio:  {}",
+        match (&info.audio_codec, info.has_audio) {
+            (Some(codec), true) => codec.clone(),
+            (None, true) => "yes".to_string(),
+            (_, false) => "none".to_string(),
+        }
+    );
+
+    let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
+    println!("Device: {}", engine.device_label());
+
+    let resolved = match args.encoder {
+        VideoEncoder::X264 => ResolvedEncoder::X264,
+        choice => video::resolve_encoder(choice, video::probe_nvenc(&tools.ffmpeg))?,
+    };
+    println!(
+        "Encoder: {} ({}), CRF {}",
+        resolved.label(),
+        resolved.codec_name(),
+        args.crf
+    );
+
+    let cancel = AtomicBool::new(false);
+    let mut on_progress = |progress: video::VideoProgress| {
+        let total = progress
+            .total_frames
+            .map(|total| total.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        eprint!(
+            "\rFrame {}/{} | {:.1} fps | eta {}",
+            progress.frame,
+            total,
+            progress.fps,
+            video::format_eta(progress.eta_secs)
+        );
+    };
+    let outcome = video::upscale_video(
+        &mut engine,
+        &tools,
+        &info,
+        &args.input,
+        &args.output,
+        args.scale,
+        args.tile,
+        args.overlap,
+        video::VideoEncodeSettings {
+            encoder: resolved,
+            crf: args.crf,
+        },
+        &cancel,
+        &mut on_progress,
+    );
+    eprintln!();
+
+    match outcome? {
+        video::VideoOutcome::Completed(result) => {
+            println!(
+                "Output: {} ({}x{}, {} frames)",
+                result.output_path.display(),
+                info.width * args.scale,
+                info.height * args.scale,
+                result.frames
+            );
+            println!("Done in {:.2}s", started.elapsed().as_secs_f64());
+            Ok(())
+        }
+        video::VideoOutcome::Cancelled => {
+            Err(anyhow::anyhow!("Video upscaling was cancelled"))
+        }
+    }
 }
