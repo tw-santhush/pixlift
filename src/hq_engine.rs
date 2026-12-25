@@ -215,6 +215,17 @@ pub fn detect_hq_status(dir: &Path) -> HqStatus {
     HqStatus::MissingModel(HqModel::Q8)
 }
 
+pub fn hq_model_installed(dir: &Path, model: HqModel) -> bool {
+    let p = hq_paths(dir);
+    if !p.python.is_file()
+        || !p.repo.join("inference_cli.py").is_file()
+        || !p.models.join("ema_vae_fp16.safetensors").is_file()
+    {
+        return false;
+    }
+    p.models.join(model.filename()).is_file()
+}
+
 #[derive(Debug, Clone)]
 pub struct HqCommandParams {
     pub python: PathBuf,
@@ -358,6 +369,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         assert!(matches!(detect_hq_status(&dir), HqStatus::MissingVenv));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ready_q8_rejects_q4_selection() {
+        let dir = std::env::temp_dir().join("pixlift_hq_ready_q8_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".venv").join("Scripts")).unwrap();
+        fs::create_dir_all(dir.join("repo")).unwrap();
+        fs::create_dir_all(dir.join("models")).unwrap();
+        fs::write(dir.join(".venv").join("Scripts").join("python.exe"), b"").unwrap();
+        fs::write(dir.join("repo").join("inference_cli.py"), b"").unwrap();
+        fs::write(dir.join("models").join("ema_vae_fp16.safetensors"), b"").unwrap();
+        fs::write(dir.join("models").join(HqModel::Q8.filename()), b"").unwrap();
+        assert!(matches!(detect_hq_status(&dir), HqStatus::Ready(HqModel::Q8)));
+        assert!(hq_model_installed(&dir, HqModel::Q8));
+        assert!(!hq_model_installed(&dir, HqModel::Q4));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -500,6 +500,7 @@ struct VideoDone {
 enum WorkerMsg {
     Loading,
     DeviceLabel(String),
+    StatusLine(String),
     Progress(usize, usize),
     Finished(Result<UpscaleResult, String>),
     Cancelled,
@@ -1221,7 +1222,8 @@ pub struct PixLiftApp {
 
     running: bool,
     cancelling: bool,
-    phase: Phase,
+                phase: Phase,
+    hq_status_line: Option<String>,
     progress_done: usize,
     progress_total: usize,
     cancel: Arc<AtomicBool>,
@@ -1494,6 +1496,7 @@ impl PixLiftApp {
             started: None,
             last_elapsed: None,
             device_label: None,
+            hq_status_line: None,
             video: None,
             video_loading: None,
             media_gen: 0,
@@ -1936,6 +1939,9 @@ impl PixLiftApp {
                 }
                 Ok(WorkerMsg::DeviceLabel(label)) => {
                     self.device_label = Some(label);
+                }
+                Ok(WorkerMsg::StatusLine(line)) => {
+                    self.hq_status_line = Some(line);
                 }
                 Ok(WorkerMsg::Progress(done, total)) => {
                     self.phase = Phase::Running;
@@ -2935,6 +2941,7 @@ impl PixLiftApp {
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
         self.progress_total = 0;
+        self.hq_status_line = None;
         self.started = Some(Instant::now());
         self.last_elapsed = None;
 
@@ -2965,9 +2972,14 @@ impl PixLiftApp {
             return;
         };
         let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
-        let status = crate::hq_engine::detect_hq_status(&hq_dir);
-        if !matches!(status, crate::hq_engine::HqStatus::Ready(_)) {
-            self.error = Some("HQ Engine not installed. Open Model Manager to install.".to_string());
+        if !crate::hq_engine::hq_model_installed(&hq_dir, self.settings.hq_model) {
+            self.error = Some(format!(
+                "{} not installed. Open Model Manager to install.",
+                match self.settings.hq_model {
+                    crate::hq_engine::HqModel::Q8 => "Q8_0",
+                    crate::hq_engine::HqModel::Q4 => "Q4_K_M",
+                }
+            ));
             return;
         }
         let Some(msg_tx) = self.msg_tx.clone() else {
@@ -2984,6 +2996,7 @@ impl PixLiftApp {
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
         self.progress_total = 0;
+        self.hq_status_line = None;
         self.started = Some(Instant::now());
         self.last_elapsed = None;
 
@@ -3017,7 +3030,15 @@ impl PixLiftApp {
 
         std::thread::spawn(move || {
             let started = Instant::now();
-            let (ptx, _prx) = mpsc::channel::<String>();
+            let (ptx, prx) = mpsc::channel::<String>();
+        let msg_tx_fwd = msg_tx.clone();
+        let ctx_fwd = ctx_clone.clone();
+        std::thread::spawn(move || {
+            for line in prx {
+                let _ = msg_tx_fwd.send(WorkerMsg::StatusLine(line));
+                ctx_fwd.request_repaint();
+            }
+        });
             let result = crate::hq_engine::run_hq_job(params, cancel.clone(), ptx);
             match result {
                 Ok(out) => match image::open(&out) {
@@ -3058,9 +3079,14 @@ impl PixLiftApp {
             return;
         };
         let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
-        let status = crate::hq_engine::detect_hq_status(&hq_dir);
-        if !matches!(status, crate::hq_engine::HqStatus::Ready(_)) {
-            self.error = Some("HQ Engine not installed. Open Model Manager to install.".to_string());
+        if !crate::hq_engine::hq_model_installed(&hq_dir, self.settings.hq_model) {
+            self.error = Some(format!(
+                "{} not installed. Open Model Manager to install.",
+                match self.settings.hq_model {
+                    crate::hq_engine::HqModel::Q8 => "Q8_0",
+                    crate::hq_engine::HqModel::Q4 => "Q4_K_M",
+                }
+            ));
             return;
         }
         let Some(msg_tx) = self.msg_tx.clone() else {
@@ -3102,6 +3128,7 @@ impl PixLiftApp {
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
         self.progress_total = 0;
+        self.hq_status_line = None;
         self.started = Some(Instant::now());
         self.last_elapsed = None;
         self.video_frame = 0;
@@ -3129,7 +3156,15 @@ impl PixLiftApp {
 
         std::thread::spawn(move || {
             let started = Instant::now();
-            let (ptx, _prx) = mpsc::channel::<String>();
+            let (ptx, prx) = mpsc::channel::<String>();
+        let msg_tx_fwd = msg_tx.clone();
+        let ctx_fwd = ctx_clone.clone();
+        std::thread::spawn(move || {
+            for line in prx {
+                let _ = msg_tx_fwd.send(WorkerMsg::StatusLine(line));
+                ctx_fwd.request_repaint();
+            }
+        });
             let result = crate::hq_engine::run_hq_job(params, cancel.clone(), ptx);
             match result {
                 Ok(out) => {
@@ -4278,6 +4313,13 @@ impl PixLiftApp {
         // ============================================================
         // ACTIONS / PROGRESS BLOCK (strictly top-down, mutually exclusive)
         // ============================================================
+        let hq_selected_ready = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+            let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+            crate::hq_engine::hq_model_installed(&hq_dir, self.settings.hq_model)
+        } else {
+            true
+        };
+
         if self.running {
             self.running_progress(ui, full_w);
             ui.add_space(6.0);
@@ -4297,16 +4339,10 @@ impl PixLiftApp {
                 self.cancelling = true;
             }
         } else {
-            let hq_ready = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
-                let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
-                matches!(crate::hq_engine::detect_hq_status(&hq_dir), crate::hq_engine::HqStatus::Ready(_))
-            } else {
-                true
-            };
             let has_media = self.original.is_some() || self.video.is_some();
             let can_upscale = has_media
                 && (if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
-                    hq_ready
+                    hq_selected_ready
                 } else {
                     self.model.is_some()
                 });
@@ -4369,6 +4405,40 @@ impl PixLiftApp {
                 {
                     self.save_as();
                 }
+            }
+        }
+
+        if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic && !hq_selected_ready {
+            let selected = self.settings.hq_model;
+            let selected_label = match selected {
+                crate::hq_engine::HqModel::Q8 => "Q8_0",
+                crate::hq_engine::HqModel::Q4 => "Q4_K_M",
+            };
+            let other_label = match selected {
+                crate::hq_engine::HqModel::Q8 => "Q4_K_M",
+                crate::hq_engine::HqModel::Q4 => "Q8_0",
+            };
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} not installed — install in Model Manager (or switch to {})",
+                    selected_label, other_label
+                ))
+                .font(theme::font_mono(10.5))
+                .color(theme::ERROR),
+            );
+            if theme::retro_button_ex(
+                ui,
+                true,
+                "Open Model Manager",
+                theme::font_mono(11.0),
+                ButtonStyle::TealOutline,
+                Vec2::new(full_w, 26.0),
+                0.0,
+            )
+            .clicked()
+            {
+                self.show_model_manager = true;
             }
         }
 
@@ -4523,11 +4593,15 @@ impl PixLiftApp {
             } else {
                 0.0
             };
-            let st = match self.phase {
-                Phase::LoadingModel => "Loading model…".to_string(),
-                _ if self.video_frame == 0 => "Starting FFmpeg…".to_string(),
-                _ if total > 0 => format!("Frame {} / {}", self.video_frame, total),
-                _ => format!("Frame {}", self.video_frame),
+            let st = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                self.hq_status_line.clone().unwrap_or_else(|| "Loading model…".to_string())
+            } else {
+                match self.phase {
+                    Phase::LoadingModel => "Loading model…".to_string(),
+                    _ if self.video_frame == 0 => "Starting FFmpeg…".to_string(),
+                    _ if total > 0 => format!("Frame {} / {}", self.video_frame, total),
+                    _ => format!("Frame {}", self.video_frame),
+                }
             };
             let ex = if self.video_frame > 0 {
                 Some(format!(
@@ -4545,20 +4619,24 @@ impl PixLiftApp {
             } else {
                 0.0
             };
-            let st = match self.phase {
-                Phase::LoadingModel => "Loading model…".to_string(),
-                _ if self.progress_total > 0 => format!(
-                    "Tile {} / {}",
-                    self.progress_done.min(self.progress_total),
-                    self.progress_total
-                ),
-                _ => "Starting…".to_string(),
+            let st = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                self.hq_status_line.clone().unwrap_or_else(|| "Loading model…".to_string())
+            } else {
+                match self.phase {
+                    Phase::LoadingModel => "Loading model…".to_string(),
+                    _ if self.progress_total > 0 => format!(
+                        "Tile {} / {}",
+                        self.progress_done.min(self.progress_total),
+                        self.progress_total
+                    ),
+                    _ => "Starting…".to_string(),
+                }
             };
             (frac, st, None)
         };
 
         // Custom #0E1214 track bordered #6BA8B8 with solid #D4B46A fill
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(full_w, 14.0), Sense::hover());
+        let (_bar_id, bar_rect) = ui.allocate_space(Vec2::new(full_w, 14.0));
         ui.painter()
             .rect_filled(bar_rect, CornerRadius::same(2), theme::SURFACE_LOWEST);
         ui.painter().rect_stroke(

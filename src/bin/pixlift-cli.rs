@@ -847,10 +847,10 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
             _ => pixlift::hq_engine::HqModel::Q8,
         };
         let dir = pixlift::hq_engine::default_hq_dir();
-        let status = pixlift::hq_engine::detect_hq_status(&dir);
-        if !matches!(status, pixlift::hq_engine::HqStatus::Ready(_)) {
+        if !pixlift::hq_engine::hq_model_installed(&dir, hq_model) {
             return Err(anyhow::anyhow!(
-                "HQ Engine not installed. Run `pixlift hq-status` for details."
+                "HQ model {} is not installed. Run `pixlift hq-status` for details.",
+                hq_model.label()
             ));
         }
         if !args.input.is_file() {
@@ -949,10 +949,10 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
             _ => pixlift::hq_engine::HqModel::Q8,
         };
         let dir = pixlift::hq_engine::default_hq_dir();
-        let status = pixlift::hq_engine::detect_hq_status(&dir);
-        if !matches!(status, pixlift::hq_engine::HqStatus::Ready(_)) {
+        if !pixlift::hq_engine::hq_model_installed(&dir, hq_model) {
             return Err(anyhow::anyhow!(
-                "HQ Engine not installed. Run `pixlift hq-status` for details."
+                "HQ model {} is not installed. Run `pixlift hq-status` for details.",
+                hq_model.label()
             ));
         }
         if !args.input.is_file() {
