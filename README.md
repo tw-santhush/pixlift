@@ -23,10 +23,6 @@ models.
 
 ## Visual Showcase
 
-Captured previews are dropping in soon. Only files that exist in `docs/` are
-rendered below; uncomment each block after adding the file.
-
-<!--
 ### Boot sequence
 <p align="center">
   <img src="docs/demo-boot.gif" alt="PixLift coin-op boot sequence" width="80%" />
@@ -48,6 +44,7 @@ rendered below; uncomment each block after adding the file.
   </tr>
 </table>
 
+<!--
 ### Demo clip
 <p align="center">
   <video src="REPLACE_WITH_UPLOADED_MP4_URL" controls muted playsinline width="80%"></video>
@@ -112,6 +109,12 @@ that model.
 PixLift uses compact single-frame Real-ESRGAN models. They remove noise and
 compression and keep edges clean; they do not invent multi-gigabyte diffusion
 micro-texture. For live-action clips, try 2x, `dn50`, and `Clean` / `Natural`.
+
+> [!TIP]
+> **Honest model tip:** current general super-resolution models (Real-ESRGAN /
+> UltraSharpV2) excel at **3D renders, games, CGI, anime, and textures**. Heavily
+> compressed or small **human faces** can look waxy or unnatural without a
+> dedicated face-restoration pass.
 
 <img src="docs/divider.svg" width="100%" alt="" />
 
