@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="PixLift Gold — Retro 4K AI Upscaler">
+  <defs>
+    <style><![CDATA[
+      .blink { animation: blink 1.1s steps(1, end) infinite; }
+      @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      .pulse { animation: pulse 2.4s ease-in-out infinite; }
+      @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+    ]]></style>
+
+    <linearGradient id="coinGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE09E"/>
+      <stop offset="0.5" stop-color="#D4B46A"/>
+      <stop offset="1" stop-color="#8F6420"/>
+    </linearGradient>
+
+    <linearGradient id="sweepGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6BA8B8" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#6BA8B8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#6BA8B8" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="bgGlow" cx="0.16" cy="0.5" r="0.42">
+      <stop offset="0" stop-color="#D4B46A" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#D4B46A" stop-opacity="0"/>
+    </radialGradient>
+
+    <pattern id="scanlines" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="4" height="1" fill="#000000" opacity="0.30"/>
+    </pattern>
+
+    <clipPath id="frameClip">
+      <rect x="10" y="10" width="1180" height="300" rx="8"/>
+    </clipPath>
+
+    <clipPath id="coinClip">
+      <circle cx="176" cy="160" r="70"/>
+    </clipPath>
+
+    <filter id="goldGlow" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer CRT bezel -->
+  <rect x="0" y="0" width="1200" height="320" rx="14" fill="#090B0C"/>
+  <rect x="10" y="10" width="1180" height="300" rx="8" fill="#121618" stroke="#2F3A40" stroke-width="1.5"/>
+  <rect x="14" y="14" width="1172" height="292" rx="6" fill="none" stroke="#2F3A40" stroke-width="1" opacity="0.45"/>
+
+  <!-- Corner ticks -->
+  <g stroke="#D4B46A" stroke-width="2" opacity="0.6" fill="none">
+    <path d="M 26 52 L 26 26 L 52 26"/>
+    <path d="M 1148 26 L 1174 26 L 1174 52"/>
+    <path d="M 26 268 L 26 294 L 52 294"/>
+    <path d="M 1148 294 L 1174 294 L 1174 268"/>
+  </g>
+
+  <!-- Hex screws -->
+  <g fill="#1F282C" stroke="#2F3A40" stroke-width="1">
+    <g>
+      <polygon points="42,34 38.5,40.06 31.5,40.06 28,34 31.5,27.94 38.5,27.94"/>
+      <circle cx="35" cy="34" r="2.4" fill="#0B0D0E" stroke="none"/>
+    </g>
+    <g transform="translate(1130 0)">
+      <polygon points="42,34 38.5,40.06 31.5,40.06 28,34 31.5,27.94 38.5,27.94"/>
+      <circle cx="35" cy="34" r="2.4" fill="#0B0D0E" stroke="none"/>
+    </g>
+    <g transform="translate(0 252)">
+      <polygon points="42,34 38.5,40.06 31.5,40.06 28,34 31.5,27.94 38.5,27.94"/>
+      <circle cx="35" cy="34" r="2.4" fill="#0B0D0E" stroke="none"/>
+    </g>
+    <g transform="translate(1130 252)">
+      <polygon points="42,34 38.5,40.06 31.5,40.06 28,34 31.5,27.94 38.5,27.94"/>
+      <circle cx="35" cy="34" r="2.4" fill="#0B0D0E" stroke="none"/>
+    </g>
+  </g>
+
+  <!-- Screen content clipped to inner bezel -->
+  <g clip-path="url(#frameClip)">
+    <rect x="10" y="10" width="1180" height="300" fill="url(#bgGlow)"/>
+    <rect x="10" y="10" width="1180" height="300" fill="url(#scanlines)" opacity="0.55"/>
+
+    <!-- Slow vertical CRT sweep -->
+    <rect x="0" y="10" width="140" height="300" fill="url(#sweepGrad)" opacity="0.16">
+      <animateTransform attributeName="transform" type="translate" from="-160 0" to="1220 0" dur="9s" repeatCount="indefinite"/>
+    </rect>
+
+    <!-- Gold coin emblem -->
+    <circle cx="176" cy="160" r="86" fill="#D4B46A" opacity="0.10"/>
+    <circle cx="176" cy="160" r="76" fill="#8F6420"/>
+    <circle cx="176" cy="160" r="70" fill="url(#coinGrad)"/>
+    <circle cx="176" cy="160" r="61" fill="none" stroke="#8F6420" stroke-width="3" opacity="0.75"/>
+    <circle cx="176" cy="160" r="56" fill="none" stroke="#FFE09E" stroke-width="1.2" opacity="0.5"/>
+    <polygon points="176,124 203,160 176,196 149,160" fill="#121618" stroke="#8F6420" stroke-width="2"/>
+    <polygon points="176,137 190,160 176,183 162,160" fill="none" stroke="#D4B46A" stroke-width="1.5" opacity="0.75"/>
+    <g clip-path="url(#coinClip)">
+      <g>
+        <animateTransform attributeName="transform" type="translate" from="-230 0" to="230 0" dur="4.8s" repeatCount="indefinite"/>
+        <rect x="-70" y="30" width="30" height="280" fill="#FFFFFF" opacity="0.35" transform="rotate(24 176 160)"/>
+        <rect x="-84" y="30" width="7" height="280" fill="#FFFFFF" opacity="0.25" transform="rotate(24 176 160)"/>
+      </g>
+    </g>
+
+    <!-- Typography -->
+    <g font-family="'JetBrains Mono','Cascadia Mono','Consolas','Courier New',monospace">
+      <text x="340" y="122" font-size="62" font-weight="700" letter-spacing="2" fill="#E6ECEF">
+        <tspan>PIXLIFT</tspan><tspan fill="#9AA8AE"> // </tspan><tspan fill="#D4B46A" filter="url(#goldGlow)">GOLD</tspan>
+      </text>
+
+      <text x="342" y="168" font-size="20" letter-spacing="4" fill="#6BA8B8">RETRO 4K AI VIDEO &amp; IMAGE UPSCALER</text>
+
+      <line x1="342" y1="194" x2="1120" y2="194" stroke="#2F3A40" stroke-width="1"/>
+
+      <text x="342" y="252" font-size="15" letter-spacing="1.5" fill="#9AA8AE">RUST · EGUI · DIRECTML · PORTABLE WINDOWS</text>
+
+      <rect x="806" y="238" width="11" height="17" fill="#D4B46A" class="blink"/>
+
+      <circle cx="846" cy="246" r="5" fill="#74B87E" class="pulse"/>
+      <text x="860" y="252" font-size="14" letter-spacing="1.2" fill="#74B87E">v2.2.0 READY</text>
+    </g>
+  </g>
+</svg>

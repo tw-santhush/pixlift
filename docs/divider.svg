@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 16" width="1200" height="16" role="presentation" aria-hidden="true">
+  <defs>
+    <linearGradient id="pulseGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#D4B46A" stop-opacity="0"/>
+      <stop offset="0.45" stop-color="#D4B46A" stop-opacity="0.85"/>
+      <stop offset="0.8" stop-color="#6BA8B8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#6BA8B8" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="7" width="1200" height="2" fill="#1F282C"/>
+  <rect x="0" y="7" width="200" height="2" fill="url(#pulseGrad)">
+    <animateTransform attributeName="transform" type="translate" from="-200 0" to="1200 0" dur="6s" repeatCount="indefinite"/>
+  </rect>
+  <rect x="0" y="7" width="2" height="2" fill="#D4B46A" opacity="0.6"/>
+  <rect x="1198" y="7" width="2" height="2" fill="#D4B46A" opacity="0.6"/>
+</svg>
