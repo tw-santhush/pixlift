@@ -87,24 +87,27 @@ enum Command {
     Upscale(UpscaleArgs),
     UpscaleVideo(VideoArgs),
     BenchVideo(BenchArgs),
+    HqStatus,
 }
 
 struct UpscaleArgs {
     input: PathBuf,
     output: PathBuf,
-    model: PathBuf,
+    model: Option<PathBuf>,
     scale: u32,
     tile: usize,
     overlap: usize,
     gpu: Device,
     strength: u32,
     grain: u32,
+    engine: String,
+    hq_model: String,
 }
 
 struct VideoArgs {
     input: PathBuf,
     output: PathBuf,
-    model: PathBuf,
+    model: Option<PathBuf>,
     scale: u32,
     tile: usize,
     overlap: usize,
@@ -113,6 +116,8 @@ struct VideoArgs {
     crf: u32,
     strength: u32,
     grain: u32,
+    engine: String,
+    hq_model: String,
 }
 
 struct BenchArgs {
@@ -153,6 +158,7 @@ fn main() -> ExitCode {
         Command::Upscale(args) => run_upscale(args),
         Command::UpscaleVideo(args) => run_upscale_video(args),
         Command::BenchVideo(args) => run_bench_video(args),
+        Command::HqStatus => run_hq_status(),
     };
 
     match result {
@@ -200,6 +206,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
         "upscale" => parse_upscale_args(&args[1..]).map(Command::Upscale),
         "upscale-video" => parse_video_args(&args[1..]).map(Command::UpscaleVideo),
         "bench-video" => parse_bench_args(&args[1..]).map(Command::BenchVideo),
+        "hq-status" => Ok(Command::HqStatus),
         other => Err(format!("Unknown command: {other}")),
     }
 }
@@ -214,6 +221,8 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
     let mut gpu: Device = Device::Auto;
     let mut strength: u32 = 100;
     let mut grain: u32 = 0;
+    let mut engine: String = "fast".to_string();
+    let mut hq_model: String = "q8".to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -238,6 +247,8 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
                 | "--gpu"
                 | "--strength"
                 | "--grain"
+                | "--engine"
+                | "--hq-model"
         );
         if !takes_value {
             return Err(format!("Unknown argument: {arg}"));
@@ -306,6 +317,18 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
                     return Err(format!("Invalid --grain value: {value} (expected 0..12)"));
                 }
             }
+            "--engine" => {
+                if value != "fast" && value != "hq" {
+                    return Err(format!("Invalid --engine value: {value} (expected fast or hq)"));
+                }
+                engine = value;
+            }
+            "--hq-model" => {
+                if value != "q8" && value != "q4" {
+                    return Err(format!("Invalid --hq-model value: {value} (expected q8 or q4)"));
+                }
+                hq_model = value;
+            }
             _ => unreachable!("flag list and match arms are kept in sync"),
         }
         i += 1;
@@ -319,7 +342,9 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
 
     let input = input.ok_or_else(|| "Missing required option --input".to_string())?;
     let output = output.ok_or_else(|| "Missing required option --output".to_string())?;
-    let model = model.ok_or_else(|| "Missing required option --model".to_string())?;
+    if engine == "fast" && model.is_none() {
+        return Err("Missing required option --model".to_string());
+    }
 
     Ok(UpscaleArgs {
         input,
@@ -331,6 +356,8 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
         gpu,
         strength,
         grain,
+        engine,
+        hq_model,
     })
 }
 
@@ -346,6 +373,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
     let mut crf: u32 = 18;
     let mut strength: u32 = 100;
     let mut grain: u32 = 0;
+    let mut engine: String = "fast".to_string();
+    let mut hq_model: String = "q8".to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -372,6 +401,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
                 | "--crf"
                 | "--strength"
                 | "--grain"
+                | "--engine"
+                | "--hq-model"
         );
         if !takes_value {
             return Err(format!("Unknown argument: {arg}"));
@@ -461,6 +492,18 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
                     return Err(format!("Invalid --grain value: {value} (expected 0..12)"));
                 }
             }
+            "--engine" => {
+                if value != "fast" && value != "hq" {
+                    return Err(format!("Invalid --engine value: {value} (expected fast or hq)"));
+                }
+                engine = value;
+            }
+            "--hq-model" => {
+                if value != "q8" && value != "q4" {
+                    return Err(format!("Invalid --hq-model value: {value} (expected q8 or q4)"));
+                }
+                hq_model = value;
+            }
             _ => unreachable!("flag list and match arms are kept in sync"),
         }
         i += 1;
@@ -474,7 +517,9 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
 
     let input = input.ok_or_else(|| "Missing required option --input".to_string())?;
     let output = output.ok_or_else(|| "Missing required option --output".to_string())?;
-    let model = model.ok_or_else(|| "Missing required option --model".to_string())?;
+    if engine == "fast" && model.is_none() {
+        return Err("Missing required option --model".to_string());
+    }
 
     Ok(VideoArgs {
         input,
@@ -488,6 +533,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
         crf,
         strength,
         grain,
+        engine,
+        hq_model,
     })
 }
 
@@ -794,16 +841,62 @@ fn truncate(text: &str, max_chars: usize) -> String {
 fn run_upscale(args: UpscaleArgs) -> Result<()> {
     let started = Instant::now();
 
+    if args.engine == "hq" {
+        let hq_model = match args.hq_model.as_str() {
+            "q4" => pixlift::hq_engine::HqModel::Q4,
+            _ => pixlift::hq_engine::HqModel::Q8,
+        };
+        let dir = pixlift::hq_engine::default_hq_dir();
+        let status = pixlift::hq_engine::detect_hq_status(&dir);
+        if !matches!(status, pixlift::hq_engine::HqStatus::Ready(_)) {
+            return Err(anyhow::anyhow!(
+                "HQ Engine not installed. Run `pixlift hq-status` for details."
+            ));
+        }
+        if !args.input.is_file() {
+            return Err(anyhow::anyhow!("Input image not found: {}", args.input.display()));
+        }
+        let img = image::open(&args.input).with_context(|| format!("Failed to open input image {}", args.input.display()))?;
+        let target = (img.height() as u32).saturating_mul(args.scale).max(720);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let params = pixlift::hq_engine::HqCommandParams {
+            python: dir.join(".venv").join("Scripts").join("python.exe"),
+            script: dir.join("repo").join("inference_cli.py"),
+            model_dir: dir.join("models"),
+            input: args.input.clone(),
+            output: args.output.clone(),
+            model: hq_model,
+            vram_mb: 8192,
+            is_video: false,
+            target_resolution: target,
+        };
+        let handle = std::thread::spawn(move || {
+            pixlift::hq_engine::run_hq_job(params, cancel.clone(), tx)
+        });
+        while let Ok(line) = rx.recv() {
+            if !line.trim().is_empty() {
+                println!("{}", line);
+            }
+        }
+        let res = handle.join().unwrap();
+        let out = res.map_err(|e| anyhow::anyhow!("{}", e))?;
+        println!("Output: {}", out.display());
+        println!("Done in {:.2}s", started.elapsed().as_secs_f64());
+        return Ok(());
+    }
+
     if !args.input.is_file() {
         return Err(anyhow::anyhow!(
             "Input image not found: {}",
             args.input.display()
         ));
     }
-    if !args.model.is_file() {
+    let model = args.model.as_ref().ok_or_else(|| anyhow::anyhow!("Missing --model"))?;
+    if !model.is_file() {
         return Err(anyhow::anyhow!(
             "Model file not found: {}",
-            args.model.display()
+            model.display()
         ));
     }
 
@@ -816,7 +909,7 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
         input.height()
     );
 
-    let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
+    let mut engine = upscaler::Engine::load(model, args.gpu)?;
     println!("Device: {}", engine.device_label());
     let result = {
         let mut progress = |done: usize, total: usize| {
@@ -850,16 +943,62 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
 fn run_upscale_video(args: VideoArgs) -> Result<()> {
     let started = Instant::now();
 
+    if args.engine == "hq" {
+        let hq_model = match args.hq_model.as_str() {
+            "q4" => pixlift::hq_engine::HqModel::Q4,
+            _ => pixlift::hq_engine::HqModel::Q8,
+        };
+        let dir = pixlift::hq_engine::default_hq_dir();
+        let status = pixlift::hq_engine::detect_hq_status(&dir);
+        if !matches!(status, pixlift::hq_engine::HqStatus::Ready(_)) {
+            return Err(anyhow::anyhow!(
+                "HQ Engine not installed. Run `pixlift hq-status` for details."
+            ));
+        }
+        if !args.input.is_file() {
+            return Err(anyhow::anyhow!("Input video not found: {}", args.input.display()));
+        }
+        video::output_container(&args.output)
+            .with_context(|| format!("Invalid --output path {}", args.output.display()))?;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let params = pixlift::hq_engine::HqCommandParams {
+            python: dir.join(".venv").join("Scripts").join("python.exe"),
+            script: dir.join("repo").join("inference_cli.py"),
+            model_dir: dir.join("models"),
+            input: args.input.clone(),
+            output: args.output.clone(),
+            model: hq_model,
+            vram_mb: 8192,
+            is_video: true,
+            target_resolution: 1080u32 * args.scale,
+        };
+        let handle = std::thread::spawn(move || {
+            pixlift::hq_engine::run_hq_job(params, cancel.clone(), tx)
+        });
+        while let Ok(line) = rx.recv() {
+            if !line.trim().is_empty() {
+                println!("{}", line);
+            }
+        }
+        let res = handle.join().unwrap();
+        let out = res.map_err(|e| anyhow::anyhow!("{}", e))?;
+        println!("Output: {}", out.display());
+        println!("Done in {:.2}s", started.elapsed().as_secs_f64());
+        return Ok(());
+    }
+
     if !args.input.is_file() {
         return Err(anyhow::anyhow!(
             "Input video not found: {}",
             args.input.display()
         ));
     }
-    if !args.model.is_file() {
+    let model = args.model.as_ref().ok_or_else(|| anyhow::anyhow!("Missing --model"))?;
+    if !model.is_file() {
         return Err(anyhow::anyhow!(
             "Model file not found: {}",
-            args.model.display()
+            model.display()
         ));
     }
     video::output_container(&args.output)
@@ -919,7 +1058,7 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
         args.crf
     );
 
-    let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
+    let mut engine = upscaler::Engine::load(model, args.gpu)?;
     println!("Device: {}", engine.device_label());
     let cancel = AtomicBool::new(false);
     let mut on_progress = |progress: video::VideoProgress| {
@@ -972,5 +1111,55 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
         video::VideoOutcome::Cancelled => {
             Err(anyhow::anyhow!("Video upscaling was cancelled"))
         }
+    }
+}
+
+fn run_hq_status() -> Result<()> {
+    let dir = pixlift::hq_engine::default_hq_dir();
+    let status = pixlift::hq_engine::detect_hq_status(&dir);
+    println!("HQ dir: {}", dir.display());
+    println!("Status: {:?}", status);
+    if let Some(py) = pixlift::hq_engine::detect_python312() {
+        println!("Python 3.12: {}", py);
+    } else {
+        println!("Python 3.12: missing");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cli_parse_tests {
+    use super::*;
+    #[test]
+    fn parse_engine_flags_video() {
+        let args = vec![
+            "--input".to_string(),
+            "in.mp4".to_string(),
+            "--output".to_string(),
+            "out.mp4".to_string(),
+            "--engine".to_string(),
+            "hq".to_string(),
+            "--hq-model".to_string(),
+            "q4".to_string(),
+        ];
+        let parsed = parse_video_args(&args).unwrap();
+        assert_eq!(parsed.engine, "hq");
+        assert_eq!(parsed.hq_model, "q4");
+    }
+    #[test]
+    fn parse_engine_flags_image() {
+        let args = vec![
+            "--input".to_string(),
+            "in.jpg".to_string(),
+            "--output".to_string(),
+            "out.png".to_string(),
+            "--engine".to_string(),
+            "hq".to_string(),
+            "--hq-model".to_string(),
+            "q8".to_string(),
+        ];
+        let parsed = parse_upscale_args(&args).unwrap();
+        assert_eq!(parsed.engine, "hq");
+        assert_eq!(parsed.hq_model, "q8");
     }
 }

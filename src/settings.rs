@@ -143,7 +143,21 @@ pub enum EncoderChoice {
     X264,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EngineMode {
+    Fast,
+    HqRealistic,
+}
+
+impl Default for EngineMode {
+    fn default() -> Self {
+        EngineMode::Fast
+    }
+}
+
+
 /// Persistent PixLift settings.
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub last_model_path: Option<PathBuf>,
@@ -172,6 +186,15 @@ pub struct Settings {
     pub skipped_update_version: Option<String>,
     #[serde(default)]
     pub recent_scores: Vec<BenchmarkScore>,
+    /// Engine mode: Fast (ONNX/DirectML) or HQ Realistic (SeedVR2 subprocess).
+    #[serde(default)]
+    pub engine_mode: EngineMode,
+    /// HQ model variant.
+    #[serde(default)]
+    pub hq_model: crate::hq_engine::HqModel,
+    /// Optional custom HQ engine install directory.
+    #[serde(default)]
+    pub hq_dir: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -202,6 +225,9 @@ impl Default for Settings {
             last_update_check_unix: None,
             skipped_update_version: None,
             recent_scores: Vec::new(),
+            engine_mode: EngineMode::Fast,
+            hq_model: crate::hq_engine::HqModel::Q8,
+            hq_dir: None,
         }
     }
 }
@@ -318,6 +344,9 @@ mod tests {
                 elapsed_secs: 1.0,
                 model_short: "m".to_string(),
             }],
+            engine_mode: EngineMode::Fast,
+            hq_model: crate::hq_engine::HqModel::Q8,
+            hq_dir: None,
         };
         let json = original.to_json();
         let parsed = Settings::from_json(&json);

@@ -132,3 +132,22 @@ Place an `.onnx` file in this folder (for example `models/realesr-general-x4v3.o
 ```powershell
 cargo run -- upscale --input input.png --output out.png --model models/realesr-general-x4v3.onnx --scale 2 --gpu auto
 ```
+
+## Optional HQ Realistic Engine (SeedVR2-3B, Phase 12)
+
+PixLift can optionally call an external SeedVR2-3B engine installed on demand in
+`%LOCALAPPDATA%\PixLift\hq_engine\`. It is NOT bundled with `pixlift.exe`.
+
+- Upstream: https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler (v2.5.24), Apache-2.0.
+- inference_cli.py has no audio handling; PixLift muxes original audio back via FFmpeg.
+
+Verified files:
+
+| File | URL | Size (bytes) | SHA-256 |
+| --- | --- | --- | --- |
+| ema_vae_fp16.safetensors | https://huggingface.co/numz/SeedVR2_comfyUI/resolve/main/ema_vae_fp16.safetensors | 501324814 | 20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1 |
+| seedvr2_ema_3b-Q8_0.gguf | https://huggingface.co/AInVFX/SeedVR2_comfyUI/resolve/main/seedvr2_ema_3b-Q8_0.gguf | 3660613984 | be0d60083a2051a265eb4b77f28edf494e6db67ffc250216f32b72292e5cbd96 |
+| seedvr2_ema_3b-Q4_K_M.gguf | https://huggingface.co/AInVFX/SeedVR2_comfyUI/resolve/main/seedvr2_ema_3b-Q4_K_M.gguf | 1995344224 | e665e3909de1a8c88a69c609bca9d43ff5a134647face2ce4497640cc3597f0e |
+
+Install with `scripts/install-hq-engine.ps1 -Model q8` (requires Python 3.12+, git).
+PyTorch cu128 is used for RTX 50-series (sm_120) support.

@@ -2106,6 +2106,9 @@ impl PixLiftApp {
             last_update_check_unix: self.settings.last_update_check_unix,
             skipped_update_version: self.settings.skipped_update_version.clone(),
             recent_scores: self.settings.recent_scores.clone(),
+            engine_mode: self.settings.engine_mode,
+            hq_model: self.settings.hq_model,
+            hq_dir: self.settings.hq_dir.clone(),
         }
     }
 
@@ -3339,6 +3342,104 @@ impl PixLiftApp {
                     Stroke::new(1.0, theme::OUTLINE_VARIANT),
                 );
                 ui.add_space(6.0);
+                // ---- ENGINE
+                ui.label(
+                    RichText::new("ENGINE")
+                        .font(theme::font_mono(11.0))
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let is_fast = self.settings.engine_mode == crate::settings::EngineMode::Fast;
+                    if theme::retro_button_ex(
+                        ui,
+                        true,
+                        "Fast (3D/Anime)",
+                        theme::font_mono(10.5),
+                        if is_fast { ButtonStyle::Amber } else { ButtonStyle::Dark },
+                        Vec2::new((cw - 6.0) / 2.0, 24.0),
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        self.settings.engine_mode = crate::settings::EngineMode::Fast;
+                    }
+                    let is_hq = self.settings.engine_mode == crate::settings::EngineMode::HqRealistic;
+                    if theme::retro_button_ex(
+                        ui,
+                        true,
+                        "HQ (Faces/Photo)",
+                        theme::font_mono(10.5),
+                        if is_hq { ButtonStyle::Amber } else { ButtonStyle::Dark },
+                        Vec2::new((cw - 6.0) / 2.0, 24.0),
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        self.settings.engine_mode = crate::settings::EngineMode::HqRealistic;
+                    }
+                });
+                if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let is_q8 = self.settings.hq_model == crate::hq_engine::HqModel::Q8;
+                        if theme::retro_button_ex(
+                            ui,
+                            true,
+                            "Q8_0 (Best)",
+                            theme::font_mono(10.0),
+                            if is_q8 { ButtonStyle::Rose } else { ButtonStyle::Dark },
+                            Vec2::new((cw - 6.0) / 2.0, 22.0),
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            self.settings.hq_model = crate::hq_engine::HqModel::Q8;
+                        }
+                        let is_q4 = self.settings.hq_model == crate::hq_engine::HqModel::Q4;
+                        if theme::retro_button_ex(
+                            ui,
+                            true,
+                            "Q4_K_M (Low VRAM)",
+                            theme::font_mono(10.0),
+                            if is_q4 { ButtonStyle::Rose } else { ButtonStyle::Dark },
+                            Vec2::new((cw - 6.0) / 2.0, 22.0),
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            self.settings.hq_model = crate::hq_engine::HqModel::Q4;
+                        }
+                    });
+                    ui.label(
+                        RichText::new("SeedVR2-3B generative restore — best for low-res portraits & real video. Slower (sec/image).")
+                            .font(theme::font_mono(10.0))
+                            .color(theme::TEXT_MUTED),
+                    );
+                    let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+                    let hq_status = crate::hq_engine::detect_hq_status(&hq_dir);
+                    if !matches!(hq_status, crate::hq_engine::HqStatus::Ready(_)) {
+                        ui.label(
+                            RichText::new("HQ Engine not installed")
+                                .font(theme::font_mono(10.5))
+                                .color(theme::TERTIARY),
+                        );
+                        if theme::retro_button_ex(
+                            ui,
+                            true,
+                            "Install HQ Engine in Model Manager",
+                            theme::font_mono(10.0),
+                            ButtonStyle::TealOutline,
+                            Vec2::new(cw, 22.0),
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            self.show_model_manager = true;
+                        }
+                    }
+                }
+                ui.add_space(4.0);
 
                 // ---- MODEL
                 ui.label(
@@ -6595,6 +6696,11 @@ impl eframe::App for PixLiftApp {
                     });
                 ui.add_space(8.0);
                 ui.separator();
+                ui.label(RichText::new("HQ REALISTIC ENGINE (OPTIONAL ADD-ON)").font(theme::font_mono(11.0)).color(theme::PRIMARY));
+                let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+                let hq_status = crate::hq_engine::detect_hq_status(&hq_dir);
+                ui.label(RichText::new(format!("Status: {:?}", hq_status)).font(theme::font_mono(10.5)).color(theme::TEXT_MUTED));
+                ui.label(RichText::new(format!("Install: ./scripts/install-hq-engine.ps1 -Model {}", if self.settings.hq_model == crate::hq_engine::HqModel::Q8 { "q8" } else { "q4" })).font(theme::font_mono(10.0)).color(theme::TEXT_MUTED));
                 ui.horizontal(|ui| {
                     if theme::retro_button_ex(
                         ui,
