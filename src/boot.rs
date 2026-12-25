@@ -22,6 +22,7 @@ pub struct BootDiagnostics {
     pub nvenc_h264: Option<bool>,
     pub nvenc_hevc: Option<bool>,
     pub credits: u8,
+    pub pending_credits: u8,
     pub skip_boot: bool,
     pub post_status: String, // "PASS", "TEST", "FAIL"
     pub checksum_progress: f32,
@@ -46,6 +47,62 @@ pub const COIN_SHEET_FRAMES: usize = COIN_SHEET_COLS * COIN_SHEET_ROWS;
 /// - amber reject jewel: x = 123..175, y = 194..246
 pub const DOOR_SLIT_NORM: [f32; 4] = [0.4867, 0.2250, 0.5133, 0.3900];
 pub const DOOR_JEWEL_NORM: [f32; 4] = [0.4100, 0.4850, 0.5867, 0.6175];
+
+/// Total coin-drop animation length in seconds (spin 0.00–0.45 s, gravity
+/// drop 0.45–0.75 s, impact sparks/shake 0.68–0.75 s).
+pub const COIN_ANIM_SECS: f32 = 0.75;
+/// Time inside the drop animation when the coin hits the slit lip: sparks,
+/// shake, and the credit/LED/jewel/1P START flip happen here.
+pub const COIN_IMPACT_SECS: f32 = 0.68;
+/// Maximum visible credits (LED shows `CREDIT xx / 09`).
+pub const MAX_CREDITS: u8 = 9;
+
+/// Move all pending credits into visible `credits`, capped at [`MAX_CREDITS`].
+pub fn flush_pending_credits(credits: &mut u8, pending: &mut u8) {
+    *credits = credits.saturating_add(*pending).min(MAX_CREDITS);
+    *pending = 0;
+}
+
+/// Advance a running coin drop at `elapsed` seconds since the click.
+/// Flushes pending credits at impact (`>= COIN_IMPACT_SECS`).
+/// Returns `true` while the drop animation is still running.
+pub fn advance_coin_drop(elapsed: f32, credits: &mut u8, pending: &mut u8) -> bool {
+    if elapsed >= COIN_IMPACT_SECS {
+        flush_pending_credits(credits, pending);
+    }
+    elapsed < COIN_ANIM_SECS
+}
+
+/// Register an `INSERT COIN` click. `previous_elapsed` is the elapsed time of
+/// a drop that is still in flight, if any. A coin that has not reached impact
+/// is flushed into `credits` before the new drop starts, so rapid clicks never
+/// lose a credit. Returns `false` when the 9-credit cap is full.
+pub fn register_coin_click(previous_elapsed: Option<f32>, credits: &mut u8, pending: &mut u8) -> bool {
+    if credits.saturating_add(*pending) >= MAX_CREDITS {
+        if let Some(t) = previous_elapsed {
+            if t >= COIN_IMPACT_SECS {
+                flush_pending_credits(credits, pending);
+            }
+        }
+        return false;
+    }
+    if previous_elapsed.is_some() {
+        flush_pending_credits(credits, pending);
+    }
+    *pending = pending.saturating_add(1);
+    true
+}
+
+/// `"2.2.0"` -> `"v2.2"` (major.minor for header pills).
+pub fn short_rom_version(ver: &str) -> String {
+    let core = ver.split(['-', '+']).next().unwrap_or(ver);
+    let mut parts = core.split('.');
+    let major = parts.next().unwrap_or("0");
+    match parts.next() {
+        Some(minor) => format!("v{major}.{minor}"),
+        None => format!("v{major}"),
+    }
+}
 
 /// UV rectangle of frame `frame_idx` in the 5×4 coin sprite sheet.
 pub fn coin_sheet_uv(frame_idx: usize) -> egui::Rect {
@@ -563,10 +620,42 @@ fn draw_coin_door_bay(
     let painter = ui.painter().clone();
     let door_h = inner.height().min(240.0).max(120.0);
     let door_w = door_h * 0.75; // exact 3:4 aspect ratio
+    let gap_x = 22.0;
+    // Right column cap: 310 px on wide screens, shrinking to fit narrow ones.
+    let col_w = (inner.width() - door_w - gap_x).clamp(0.0, 310.0);
+    let cluster_w = door_w + gap_x + col_w;
+    let cluster_left = (inner.center().x - cluster_w * 0.5).max(inner.left());
     let door_base = Rect::from_center_size(
-        Pos2::new(inner.left() + door_w * 0.5, inner.center().y),
+        Pos2::new(cluster_left + door_w * 0.5, inner.center().y),
         Vec2::new(door_w, door_h),
     );
+
+    let col_left = door_base.right() + gap_x;
+    let led_h = 64.0;
+    let btn_h = 50.0;
+    let btn_gap = 12.0;
+    let content_h = led_h + 14.0 + btn_h + btn_gap + btn_h;
+    let content_top = (inner.center().y - content_h * 0.5)
+        .clamp(inner.top(), (inner.bottom() - content_h).max(inner.top()));
+
+    // Subtle thin recessed backing around the centered control-panel cluster.
+    let panel_top = content_top.min(door_base.top()) - 14.0;
+    let panel_bottom = (content_top + content_h).max(door_base.bottom()) + 14.0;
+    let panel_pad_x = 16.0;
+    let panel_rect = Rect::from_min_max(
+        Pos2::new(cluster_left - panel_pad_x, panel_top),
+        Pos2::new(col_left + col_w + panel_pad_x, panel_bottom),
+    )
+    .intersect(inner);
+    if panel_rect.width() > 20.0 && panel_rect.height() > 20.0 {
+        painter.rect_filled(panel_rect, 3.0, theme::SURFACE_LOW);
+        painter.rect_stroke(
+            panel_rect,
+            3.0,
+            Stroke::new(1.0, theme::OUTLINE_VARIANT),
+            StrokeKind::Inside,
+        );
+    }
 
     // Damped 2-3 px shake for the impact window (0.66..=0.75 s of the anim).
     let shake = match diag.coin_anim {
@@ -689,15 +778,6 @@ fn draw_coin_door_bay(
     }
 
     // ---- Right column: recessed LED box + stacked chunky buttons.
-    let gap_x = 24.0;
-    let col_left = door_base.right() + gap_x;
-    let col_w = (inner.right() - col_left).max(40.0);
-    let led_h = 64.0;
-    let btn_h = 50.0;
-    let btn_gap = 12.0;
-    let content_h = led_h + 14.0 + btn_h + btn_gap + btn_h;
-    let content_top = (inner.center().y - content_h * 0.5).max(inner.top());
-
     // Recessed LED box: `CREDIT 00 / 09` + crisp status label.
     let led_rect = Rect::from_min_size(Pos2::new(col_left, content_top), Vec2::new(col_w, led_h));
     painter.rect_filled(led_rect, 2.0, theme::SURFACE_CARD);
@@ -747,7 +827,7 @@ fn draw_coin_door_bay(
     let mut coin_ui = ui.new_child(UiBuilder::new().max_rect(coin_btn_rect));
     if theme::retro_button_ex(
         &mut coin_ui,
-        !diag.is_booting && diag.credits < 9,
+        !diag.is_booting && diag.credits.saturating_add(diag.pending_credits) < MAX_CREDITS,
         "INSERT COIN",
         theme::font_display_bold(17.0),
         ButtonStyle::Amber,
@@ -956,6 +1036,87 @@ mod tests {
         assert!((f19.min.y - 0.75).abs() < 1e-6);
         assert!((f19.max.x - 1.0).abs() < 1e-6);
         assert!((f19.max.y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn coin_credit_flips_at_impact_only() {
+        let (mut credits, mut pending) = (0u8, 0u8);
+        assert!(register_coin_click(None, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (0, 1));
+
+        // (a) before 0.68 s the visible credit stays 0.
+        assert!(advance_coin_drop(0.30, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (0, 1));
+        assert!(advance_coin_drop(0.679, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (0, 1));
+
+        // (b) at >= 0.68 s the credit flips to 1.
+        assert!(advance_coin_drop(0.68, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (1, 0));
+        assert!(!advance_coin_drop(COIN_ANIM_SECS, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (1, 0));
+    }
+
+    #[test]
+    fn rapid_second_click_flushes_first_coin() {
+        // (c) second click mid-drop flushes the first coin, ends at 2 credits.
+        let (mut credits, mut pending) = (0u8, 0u8);
+        assert!(register_coin_click(None, &mut credits, &mut pending));
+        assert!(advance_coin_drop(0.30, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (0, 1));
+
+        // Rapid click before impact: first coin lands immediately.
+        assert!(register_coin_click(Some(0.30), &mut credits, &mut pending));
+        assert_eq!((credits, pending), (1, 1));
+
+        // New drop reaches impact: second coin lands.
+        assert!(advance_coin_drop(0.50, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (1, 1));
+        assert!(advance_coin_drop(0.68, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (2, 0));
+    }
+
+    #[test]
+    fn credit_cap_holds_at_nine() {
+        // (d) rapid click at 8 credits + 1 pending is rejected; the pending
+        // coin still lands and the cap holds at 9.
+        let (mut credits, mut pending) = (8u8, 0u8);
+        assert!(register_coin_click(None, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (8, 1));
+        assert!(!register_coin_click(Some(0.30), &mut credits, &mut pending));
+        assert_eq!((credits, pending), (8, 1));
+        assert!(!advance_coin_drop(COIN_ANIM_SECS, &mut credits, &mut pending));
+        assert_eq!((credits, pending), (9, 0));
+
+        // Mid-drop past impact: credit flips, animation still running, and
+        // further clicks are rejected.
+        let (mut c2, mut p2) = (8u8, 1u8);
+        assert!(advance_coin_drop(0.70, &mut c2, &mut p2));
+        assert_eq!((c2, p2), (9, 0));
+        assert!(!register_coin_click(None, &mut c2, &mut p2));
+        assert_eq!((c2, p2), (9, 0));
+
+        // Nine normal drops fill the cap; further drops are rejected.
+        let (mut credits, mut pending) = (0u8, 0u8);
+        for expected in 1..=MAX_CREDITS {
+            assert!(register_coin_click(None, &mut credits, &mut pending));
+            assert!(!advance_coin_drop(COIN_ANIM_SECS, &mut credits, &mut pending));
+            assert_eq!((credits, pending), (expected, 0));
+        }
+        for _ in 0..5 {
+            assert!(!register_coin_click(None, &mut credits, &mut pending));
+            assert!(!advance_coin_drop(COIN_ANIM_SECS, &mut credits, &mut pending));
+            assert_eq!((credits, pending), (MAX_CREDITS, 0));
+        }
+    }
+
+    #[test]
+    fn short_rom_version_takes_major_minor() {
+        assert_eq!(short_rom_version("2.2.0"), "v2.2");
+        assert_eq!(short_rom_version("2.10.3"), "v2.10");
+        assert_eq!(short_rom_version("3.0"), "v3.0");
+        assert_eq!(short_rom_version("2.2.0-beta.1"), "v2.2");
+        assert_eq!(short_rom_version("2"), "v2");
     }
 
     #[test]

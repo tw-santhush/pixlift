@@ -69,9 +69,6 @@ const TILE_OPTIONS: [usize; 6] = [0, 128, 256, 512, 768, 1024];
 /// Dedicated-VRAM threshold (MB) at or above which Whole Frame is the
 /// default tile choice.
 const WHOLE_FRAME_MIN_VRAM_MB: u64 = 6144;
-/// Coin-drop spin/drop animation duration in seconds (~0.75 s total:
-/// spin 0.00–0.45 s, gravity drop 0.45–0.75 s, impact 0.68–0.75 s).
-const COIN_ANIM_SECS: f32 = 0.75;
 /// CRT power-on wipe transition duration in seconds.
 const POWERON_SECS: f32 = 0.45;
 
@@ -1230,6 +1227,7 @@ pub struct PixLiftApp {
 
     active_tab: AppTab,
     credits: u8,
+    pending_credits: u8,
     coin_anim_start: Option<Instant>,
     poweron_start: Option<Instant>,
     crt_exclude_rect: Option<Rect>,
@@ -1489,6 +1487,7 @@ impl PixLiftApp {
             last_saved_settings: settings_snapshot,
             active_tab: if loaded_settings.skip_boot_screen { AppTab::Studio } else { AppTab::Boot },
             credits: 0,
+            pending_credits: 0,
             coin_anim_start: None,
             poweron_start: None,
             crt_exclude_rect: None,
@@ -4848,17 +4847,17 @@ impl PixLiftApp {
             "FAIL".to_string()
         };
 
-        let coin_anim = if let Some(start) = self.coin_anim_start {
+        // Advance the running coin drop: pending credits flush into visible
+        // credits at the impact mark (0.68 s), animation ends at 0.75 s.
+        let mut coin_anim = None;
+        if let Some(start) = self.coin_anim_start {
             let elapsed = start.elapsed().as_secs_f32();
-            if elapsed >= COIN_ANIM_SECS {
-                self.coin_anim_start = None;
-                None
+            if crate::boot::advance_coin_drop(elapsed, &mut self.credits, &mut self.pending_credits) {
+                coin_anim = Some((elapsed / crate::boot::COIN_ANIM_SECS).clamp(0.0, 1.0));
             } else {
-                Some(elapsed / COIN_ANIM_SECS)
+                self.coin_anim_start = None;
             }
-        } else {
-            None
-        };
+        }
         let coin_anim_active = coin_anim.is_some();
 
         let diag = crate::boot::BootDiagnostics {
@@ -4872,6 +4871,7 @@ impl PixLiftApp {
             nvenc_h264: self.nvenc_ok,
             nvenc_hevc: self.hevc_nvenc_ok,
             credits: self.credits,
+            pending_credits: self.pending_credits,
             skip_boot: self.settings.skip_boot_screen,
             post_status,
             checksum_progress: self.rom_checksum_progress,
@@ -4892,14 +4892,22 @@ impl PixLiftApp {
 
         let actions = crate::boot::render(ui, &diag);
 
-        if actions.insert_coin && self.credits < 9 {
-            self.credits += 1;
-            self.coin_anim_start = Some(Instant::now());
-            if self.settings.sfx_enabled {
-                audio::play(Sfx::CoinInsert);
+        if actions.insert_coin {
+            let prev_elapsed = self.coin_anim_start.map(|s| s.elapsed().as_secs_f32());
+            if crate::boot::register_coin_click(
+                prev_elapsed,
+                &mut self.credits,
+                &mut self.pending_credits,
+            ) {
+                self.coin_anim_start = Some(Instant::now());
+                if self.settings.sfx_enabled {
+                    audio::play(Sfx::CoinInsert);
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
-            ctx.request_repaint_after(Duration::from_millis(16));
         }
+        // 1P START only arms from landed credits; a pending coin must hit the
+        // slot lip first, so the button state matches what the LED shows.
         if actions.start_1p && self.credits > 0 && !is_booting {
             if self.settings.sfx_enabled {
                 audio::play(Sfx::StartGame);
@@ -5831,11 +5839,15 @@ impl eframe::App for PixLiftApp {
                     );
                     ui.allocate_exact_size(Vec2::new(title_galley.size().x + 2.0, 22.0), Sense::hover());
 
+                    let rom_pill = format!(
+                        "ROM {}",
+                        crate::boot::short_rom_version(env!("CARGO_PKG_VERSION"))
+                    );
                     let pill_r = theme::draw_pill(
                         ui.painter(),
                         Pos2::new(ui.cursor().min.x, cy),
                         Align2::LEFT_CENTER,
-                        "ROM v2.0",
+                        &rom_pill,
                         theme::font_mono(10.5),
                         theme::SECONDARY_CONTAINER,
                         theme::SECONDARY,
