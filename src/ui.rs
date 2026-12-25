@@ -1652,6 +1652,9 @@ impl PixLiftApp {
                     }
                     self.video_loading = None;
                     self.video = Some(info.clone());
+                    if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                        audio::play_volume(Sfx::MediaLoad, self.settings.sfx_volume);
+                    }
                     // Videos default to the Fast engine; pick ClearRealityV1 if
                     // installed so realistic video runs in a few minutes.
                     if !self.running && !self.video_job_running {
@@ -1910,6 +1913,9 @@ impl PixLiftApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
+        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+            audio::play_volume(Sfx::UpscaleStart, self.settings.sfx_volume);
+        }
         self.video_job_running = true;
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
@@ -2056,7 +2062,7 @@ impl PixLiftApp {
                         );
                     }
                     if self.settings.sfx_enabled {
-                        audio::play(Sfx::JobDone);
+                        audio::play_volume(Sfx::UpscaleComplete, self.settings.sfx_volume);
                     }
                     self.finish_run();
                     self.error = None;
@@ -2064,10 +2070,16 @@ impl PixLiftApp {
                     self.reset_view();
                 }
                 Ok(WorkerMsg::Finished(Err(message))) => {
+                    if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                        audio::play_volume(Sfx::Error, self.settings.sfx_volume);
+                    }
                     self.finish_run();
                     self.error = Some(message);
                 }
                 Ok(WorkerMsg::Cancelled) => {
+                    if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                        audio::play_volume(Sfx::Cancel, self.settings.sfx_volume);
+                    }
                     self.finish_run();
                     self.progress_done = 0;
                     self.progress_total = 0;
@@ -2136,7 +2148,7 @@ impl PixLiftApp {
                             self.upscaled_scale = done.scale;
                         }
                         if self.settings.sfx_enabled {
-                            audio::play(Sfx::JobDone);
+                            audio::play_volume(Sfx::UpscaleComplete, self.settings.sfx_volume);
                         }
                         self.finish_run();
                         self.error = None;
@@ -2144,11 +2156,17 @@ impl PixLiftApp {
                 }
                 Ok(WorkerMsg::VideoFinished(Err(message))) => {
                     self.preview_clip_job = false;
+                    if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                        audio::play_volume(Sfx::Error, self.settings.sfx_volume);
+                    }
                     self.finish_run();
                     self.error = Some(message);
                 }
                 Ok(WorkerMsg::VideoCancelled) => {
                     self.preview_clip_job = false;
+                    if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                        audio::play_volume(Sfx::Cancel, self.settings.sfx_volume);
+                    }
                     self.finish_run();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -2245,6 +2263,7 @@ impl PixLiftApp {
             skip_boot_screen: self.settings.skip_boot_screen,
             crt_fx_enabled: self.settings.crt_fx_enabled,
             sfx_enabled: self.settings.sfx_enabled,
+            sfx_volume: self.settings.sfx_volume,
             last_update_check_unix: self.settings.last_update_check_unix,
             skipped_update_version: self.settings.skipped_update_version.clone(),
             recent_scores: self.settings.recent_scores.clone(),
@@ -2398,6 +2417,9 @@ impl PixLiftApp {
                 let rgba_clone = rgba.clone();
                 self.original = Some(Arc::new(rgba));
                 self.input_path = Some(path);
+                if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                    audio::play_volume(Sfx::MediaLoad, self.settings.sfx_volume);
+                }
                 // auto-bump target resolution
                 let min_side = rgba_clone.width().min(rgba_clone.height());
                 let presets = [
@@ -2531,6 +2553,9 @@ impl PixLiftApp {
                             item.output_path = Some(output_path.clone());
                         }
                     }
+                    if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                        audio::play_volume(Sfx::PassComplete, self.settings.sfx_volume);
+                    }
                     self.batch_done += 1;
                     ctx.request_repaint();
                 }
@@ -2549,7 +2574,7 @@ impl PixLiftApp {
                         && !self.batch_cancel.load(Ordering::Relaxed)
                         && self.settings.sfx_enabled
                     {
-                        audio::play(Sfx::JobDone);
+                        audio::play_volume(Sfx::UpscaleComplete, self.settings.sfx_volume);
                     }
                     ctx.request_repaint();
                 }
@@ -2660,6 +2685,9 @@ impl PixLiftApp {
             }
             self.rom_checksum_progress = 1.0;
             self.rom_checksum_label = "100% VERIFIED".to_string();
+            if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                audio::play_volume(Sfx::ModelDownload, self.settings.sfx_volume);
+            }
             if self.ffmpeg_ok.unwrap_or(false) {
                 self.rom_checksum_status = "PASS".to_string();
             }
@@ -3032,6 +3060,9 @@ impl PixLiftApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
+        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+            audio::play_volume(Sfx::UpscaleStart, self.settings.sfx_volume);
+        }
         self.video_job_running = false;
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
@@ -3089,6 +3120,9 @@ impl PixLiftApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
+        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+            audio::play_volume(Sfx::UpscaleStart, self.settings.sfx_volume);
+        }
         self.video_job_running = false;
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
@@ -3243,6 +3277,9 @@ impl PixLiftApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
+        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+            audio::play_volume(Sfx::UpscaleStart, self.settings.sfx_volume);
+        }
         self.video_job_running = true;
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
@@ -3418,6 +3455,9 @@ impl PixLiftApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancelling = false;
         self.running = true;
+        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+            audio::play_volume(Sfx::UpscaleStart, self.settings.sfx_volume);
+        }
         self.video_job_running = true;
         self.phase = Phase::LoadingModel;
         self.progress_done = 0;
@@ -3808,6 +3848,9 @@ impl PixLiftApp {
                     )
                     .clicked()
                     {
+                        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                            audio::play_volume(Sfx::TabSwitch, self.settings.sfx_volume);
+                        }
                         self.settings.engine_mode = crate::settings::EngineMode::Fast;
                     }
                     let is_hq = self.settings.engine_mode == crate::settings::EngineMode::HqRealistic;
@@ -3822,6 +3865,9 @@ impl PixLiftApp {
                     )
                     .clicked()
                     {
+                        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                            audio::play_volume(Sfx::TabSwitch, self.settings.sfx_volume);
+                        }
                         self.settings.engine_mode = crate::settings::EngineMode::HqRealistic;
                     }
                 });
@@ -3881,6 +3927,9 @@ impl PixLiftApp {
                             )
                             .clicked()
                             {
+                                if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                                    audio::play_volume(Sfx::TabSwitch, self.settings.sfx_volume);
+                                }
                                 self.settings.engine_mode = crate::settings::EngineMode::Fast;
                                 let models = discover_models();
                                 if let Some(path) = models
@@ -5564,7 +5613,7 @@ impl PixLiftApp {
                     "FAIL".to_string()
                 };
                 if self.rom_checksum_status == "PASS" && self.settings.sfx_enabled {
-                    audio::play(Sfx::PostPass);
+                    audio::play_volume(Sfx::PostPass, self.settings.sfx_volume);
                 }
                 self.rom_checksum_label = if res.model_ok {
                     "100% VERIFIED".to_string()
@@ -5643,6 +5692,7 @@ impl PixLiftApp {
             is_retesting: self.retest_rx.is_some(),
             is_booting,
             sfx_enabled: self.settings.sfx_enabled,
+            sfx_volume: self.settings.sfx_volume,
             coin_sheet_tex: self.coin_sheet_tex.clone(),
             coin_door_tex: self.coin_door_tex.clone(),
             coin_anim,
@@ -5665,7 +5715,7 @@ impl PixLiftApp {
             ) {
                 self.coin_anim_start = Some(Instant::now());
                 if self.settings.sfx_enabled {
-                    audio::play(Sfx::CoinInsert);
+                    audio::play_volume(Sfx::CoinInsert, self.settings.sfx_volume);
                 }
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
@@ -5674,7 +5724,7 @@ impl PixLiftApp {
         // slot lip first, so the button state matches what the LED shows.
         if actions.start_1p && self.credits > 0 && !is_booting {
             if self.settings.sfx_enabled {
-                audio::play(Sfx::StartGame);
+                audio::play_volume(Sfx::UpscaleStart, self.settings.sfx_volume);
             }
             self.poweron_start = Some(Instant::now());
             self.active_tab = AppTab::Studio;
@@ -5688,6 +5738,9 @@ impl PixLiftApp {
         }
         if let Some(sfx) = actions.sfx_changed {
             self.settings.sfx_enabled = sfx;
+        }
+        if let Some(vol) = actions.sfx_volume_changed {
+            self.settings.sfx_volume = vol;
         }
         if coin_anim_active {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -6683,6 +6736,9 @@ impl eframe::App for PixLiftApp {
                     .clicked()
                     {
                         self.settings.crt_fx_enabled = !self.settings.crt_fx_enabled;
+                        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                            audio::play_volume(Sfx::Click, self.settings.sfx_volume);
+                        }
                     }
                     if theme::retro_button_ex(
                         ui,
@@ -6700,6 +6756,23 @@ impl eframe::App for PixLiftApp {
                     .clicked()
                     {
                         self.settings.sfx_enabled = !self.settings.sfx_enabled;
+                        if self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                            audio::play_volume(Sfx::Click, self.settings.sfx_volume);
+                        }
+                    }
+                    let mut vol = self.settings.sfx_volume;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut vol, 0.0..=1.0)
+                                .show_value(false)
+                                .text("VOL"),
+                        )
+                        .changed()
+                    {
+                        self.settings.sfx_volume = vol;
+                    }
+                    if ui.small_button("TEST").clicked() && self.settings.sfx_enabled && self.settings.sfx_volume > 0.0 {
+                        audio::play_volume(Sfx::CoinInsert, self.settings.sfx_volume);
                     }
                     if let Some(info) = self.available_update.clone() {
                         let newer = updater::is_newer_version(

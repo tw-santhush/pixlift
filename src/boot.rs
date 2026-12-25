@@ -30,6 +30,7 @@ pub struct BootDiagnostics {
     pub is_retesting: bool,
     pub is_booting: bool,
     pub sfx_enabled: bool,
+    pub sfx_volume: f32,
     pub coin_sheet_tex: Option<egui::TextureHandle>,
     pub coin_door_tex: Option<egui::TextureHandle>,
     pub coin_anim: Option<f32>,
@@ -125,6 +126,7 @@ pub struct BootActions {
     pub open_models: bool,
     pub skip_boot_changed: Option<bool>,
     pub sfx_changed: Option<bool>,
+    pub sfx_volume_changed: Option<f32>,
 }
 
 /// Render Screen 1 full-width across `ui` (NO sidebar).
@@ -399,6 +401,16 @@ fn render_post_card(ui: &mut Ui, bounds: Rect, diag: &BootDiagnostics, actions: 
                     .changed()
                 {
                     actions.sfx_changed = Some(sfx);
+                }
+                let mut vol = diag.sfx_volume;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut vol, 0.0..=1.0)
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    actions.sfx_volume_changed = Some(vol);
                 }
             });
         });

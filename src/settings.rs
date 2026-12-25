@@ -180,6 +180,8 @@ pub struct Settings {
     pub crt_fx_enabled: bool,
     #[serde(default = "default_true")]
     pub sfx_enabled: bool,
+    #[serde(default = "default_sfx_volume")]
+    pub sfx_volume: f32,
     #[serde(default)]
     pub last_update_check_unix: Option<u64>,
     #[serde(default)]
@@ -199,6 +201,10 @@ pub struct Settings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_sfx_volume() -> f32 {
+    0.30
 }
 
 fn default_target_resolution() -> TargetResolution {
@@ -222,6 +228,7 @@ impl Default for Settings {
             skip_boot_screen: false,
             crt_fx_enabled: true,
             sfx_enabled: true,
+            sfx_volume: 0.30,
             last_update_check_unix: None,
             skipped_update_version: None,
             recent_scores: Vec::new(),
@@ -255,6 +262,11 @@ impl Settings {
         }
         if self.grain > 12 {
             self.grain = 12;
+        }
+        if !self.sfx_volume.is_finite() {
+            self.sfx_volume = 0.30;
+        } else {
+            self.sfx_volume = self.sfx_volume.clamp(0.0, 1.0);
         }
     }
 
@@ -335,6 +347,7 @@ mod tests {
             skip_boot_screen: true,
             crt_fx_enabled: false,
             sfx_enabled: false,
+            sfx_volume: 0.42,
             last_update_check_unix: Some(1_700_000_000),
             skipped_update_version: Some("v9.9.9".to_string()),
             recent_scores: vec![BenchmarkScore {
@@ -378,6 +391,23 @@ mod tests {
         assert_eq!(s.crf, 28);
         assert_eq!(s.blend_strength, 1.0);
         assert_eq!(s.grain, 12);
+    }
+
+    #[test]
+    fn legacy_json_defaults_sfx_fields() {
+        let json = r#"{
+            "last_model_path": null,
+            "scale": 4,
+            "tile_size": 256,
+            "gpu_choice": "auto",
+            "encoder": "auto",
+            "crf": 18,
+            "blend_strength": 1.0,
+            "grain": 0
+        }"#;
+        let s = Settings::from_json(json);
+        assert!(s.sfx_enabled);
+        assert!((s.sfx_volume - 0.30).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -88,6 +88,7 @@ enum Command {
     UpscaleVideo(VideoArgs),
     BenchVideo(BenchArgs),
     HqStatus,
+    TestSfx,
 }
 
 struct UpscaleArgs {
@@ -159,6 +160,7 @@ fn main() -> ExitCode {
         Command::UpscaleVideo(args) => run_upscale_video(args),
         Command::BenchVideo(args) => run_bench_video(args),
         Command::HqStatus => run_hq_status(),
+        Command::TestSfx => run_test_sfx(),
     };
 
     match result {
@@ -207,6 +209,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
         "upscale-video" => parse_video_args(&args[1..]).map(Command::UpscaleVideo),
         "bench-video" => parse_bench_args(&args[1..]).map(Command::BenchVideo),
         "hq-status" => Ok(Command::HqStatus),
+        "test-sfx" => Ok(Command::TestSfx),
         other => Err(format!("Unknown command: {other}")),
     }
 }
@@ -1173,4 +1176,17 @@ mod cli_parse_tests {
         assert_eq!(parsed.engine, "hq");
         assert_eq!(parsed.hq_model, "q8");
     }
+}
+
+fn run_test_sfx() -> Result<()> {
+    use pixlift::audio::{self, Sfx};
+    let path = std::env::temp_dir().join("pixlift_coin_test.wav");
+    // Prefer TEMP env var exact path if set.
+    let path = std::env::var("TEMP")
+        .map(|t| std::path::PathBuf::from(t).join("pixlift_coin_test.wav"))
+        .unwrap_or(path);
+    let bytes = audio::synth_wav_with_volume(Sfx::CoinInsert, 0.30);
+    std::fs::write(&path, &bytes).context("write test wav")?;
+    println!("Wrote {} ({} bytes)", path.display(), bytes.len());
+    Ok(())
 }
