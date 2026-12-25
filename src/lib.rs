@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod batch;
+pub mod faces;
 pub mod boot;
 pub mod crt;
 pub mod downloader;

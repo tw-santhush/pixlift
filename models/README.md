@@ -110,6 +110,45 @@ All models used by PixLift follow the same contract:
 
 ## Usage
 
+## Optional face restoration pack (`models/faces/`)
+
+PixLift can optionally run a two-stage face pass (YuNet detector + GFPGAN v1.4
+restorer) **after** the 4x SR upscale. The pack is **not** part of `MODEL_CATALOG`
+and never appears in the `MODEL` dropdown. Download it from `ROM // MODEL MANAGER`
+-> `FACE RESTORATION (OPTIONAL ADD-ONS)`, or with the CLI. Stored under
+`models/faces/`.
+
+### Detector - `face_detection_yunet_2026may` (MIT)
+
+- Source: https://huggingface.co/pollen-robotics/face_detection_yunet_2026may
+- License: MIT
+- Saved as `models/faces/face_detection_yunet_2026may.onnx` (gitignored)
+- Size: 229,738 bytes
+- SHA-256: `ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0`
+- Direct download:
+  https://huggingface.co/pollen-robotics/face_detection_yunet_2026may/resolve/main/face_detection_yunet_2026may.onnx
+- ONNX details: FP32, dynamic H/W (`[1, 3, -1, -1]`), BGR 0..255 input, 12
+  outputs (`cls`/`obj`/`bbox`/`kps` at strides 8/16/32). Detection runs on the
+  pre-upscale source capped to ~960 px, then landmarks scale to the output.
+- RTX 5060 Laptop: ~72 ms per source frame (1024x1024 input).
+
+### Restorer - `gfpgan-v1.4` (Apache-2.0 weights; FFHQ CC BY-NC-SA 4.0 data)
+
+- Source: https://huggingface.co/momoapps/optimix-models
+- License: Apache-2.0 weights; trained on the FFHQ dataset (CC BY-NC-SA 4.0
+  compilation). Whether those terms carry over to the weights is unsettled -
+  review before commercial use.
+- Saved as `models/faces/gfpgan-v1.4.onnx` (gitignored)
+- Size: 170,362,246 bytes
+- SHA-256: `6b12e9428c2a0983b2726604f09c4eec9e2e250370c79946a31b139f9befc1ea`
+- Direct download:
+  https://huggingface.co/momoapps/optimix-models/resolve/main/gfpgan-v1.4.onnx
+- ONNX details: FP32 I/O, fixed `[1, 3, 512, 512]` RGB in `-1..1`, output
+  `[1, 3, 512, 512]`. Runs on aligned 512x512 crops with a feathered blend.
+- RTX 5060 Laptop: ~37 ms per face crop.
+
+## Usage
+
 Place an `.onnx` file in this folder (for example `models/realesr-general-x4v3.onnx`) and run:
 
 ```powershell

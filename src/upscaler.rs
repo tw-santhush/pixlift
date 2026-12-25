@@ -178,6 +178,11 @@ pub struct Engine {
     /// Set when a Whole Frame inference failed, so later frames go straight
     /// to the tiled fallback instead of retrying a failing allocation.
     whole_frame_failed: bool,
+    /// Optional face restoration (YuNet + GFPGAN v1.4). `None` means the
+    /// general SR path is completely untouched.
+    face: Option<crate::faces::FaceEnhancer>,
+    /// Blend strength for the face pass (`0.0..=1.0`, default `0.60`).
+    face_strength: f32,
 }
 
 impl Engine {
@@ -190,33 +195,8 @@ impl Engine {
         if !model_path.is_file() {
             return Err(anyhow!("Model file not found: {}", model_path.display()));
         }
-        match device {
-            Device::Cpu => Self::load_cpu(model_path),
-            Device::DirectMl(device_id) => Self::load_directml(model_path, device_id, None),
-            Device::Auto => {
-                let gpus = match gpu::enumerate_gpus() {
-                    Ok(gpus) => gpus,
-                    Err(e) => {
-                        eprintln!("warning: could not list GPUs ({e:#}); using CPU");
-                        return Self::load_cpu(model_path);
-                    }
-                };
-                let Some(recommended) = gpu::recommended_gpu(&gpus) else {
-                    eprintln!("warning: no DXGI adapter found; using CPU");
-                    return Self::load_cpu(model_path);
-                };
-                match Self::load_directml(model_path, recommended.device_id, Some(&recommended.name)) {
-                    Ok(engine) => Ok(engine),
-                    Err(e) => {
-                        eprintln!(
-                            "warning: DirectML on GPU {} ({}) failed: {e:#}; falling back to CPU",
-                            recommended.device_id, recommended.name
-                        );
-                        Self::load_cpu(model_path)
-                    }
-                }
-            }
-        }
+        let (session, device_label) = load_session_on_device(model_path, device)?;
+        Self::from_session(session, device_label)
     }
 
     /// Human-readable description of the active device.
@@ -224,18 +204,30 @@ impl Engine {
         &self.device_label
     }
 
-    fn load_cpu(model_path: &Path) -> Result<Self> {
-        let session = build_session(model_path, None)?;
-        Self::from_session(session, "CPU".to_string())
+    /// Attach (or detach) the optional face restoration pass. The general SR
+    /// path is unchanged when this is `None`.
+    pub fn set_face_enhancer(&mut self, enhancer: Option<crate::faces::FaceEnhancer>) {
+        self.face = enhancer;
     }
 
-    fn load_directml(model_path: &Path, device_id: i32, gpu_name: Option<&str>) -> Result<Self> {
-        let session = build_session(model_path, Some(device_id))?;
-        let label = match gpu_name {
-            Some(name) if !name.is_empty() => format!("DirectML (device {device_id}: {name})"),
-            _ => format!("DirectML (device {device_id})"),
+    /// Remove and return the attached face enhancer (used by workers to cache
+    /// the loaded face pack across requests).
+    pub fn take_face_enhancer(&mut self) -> Option<crate::faces::FaceEnhancer> {
+        self.face.take()
+    }
+
+    /// True when a face restoration pass is attached to this engine.
+    pub fn has_face_enhancer(&self) -> bool {
+        self.face.is_some()
+    }
+
+    /// Set the face blend strength (`0.0..=1.0`).
+    pub fn set_face_strength(&mut self, strength: f32) {
+        self.face_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            crate::faces::DEFAULT_FACE_STRENGTH
         };
-        Self::from_session(session, label)
     }
 
     fn from_session(session: Session, device_label: String) -> Result<Self> {
@@ -257,6 +249,8 @@ impl Engine {
             nchw: Vec::new(),
             tile_rgb: Vec::new(),
             whole_frame_failed: false,
+            face: None,
+            face_strength: crate::faces::DEFAULT_FACE_STRENGTH,
         })
     }
 
@@ -399,6 +393,25 @@ impl Engine {
             out,
             &mut local,
         )?;
+        if completed && !cancel.load(Ordering::Relaxed) {
+            if self.face.is_some() {
+                let strength = self.face_strength;
+                let out_w = width * MODEL_SCALE;
+                let out_h = height * MODEL_SCALE;
+                if let Some(face) = self.face.as_mut() {
+                    face.enhance_frame(
+                        &rgb[..frame_bytes],
+                        width,
+                        height,
+                        out.as_mut_slice(),
+                        out_w,
+                        out_h,
+                        strength,
+                    )
+                    .with_context(|| "Face restoration failed")?;
+                }
+            }
+        }
         if let Some(timings) = timings {
             timings.add(&local);
         }
@@ -470,6 +483,25 @@ impl Engine {
         } else {
             rgb4
         };
+
+        // Optional face restoration runs after the SR upscale, before realism
+        // blend and grain. Detection uses the pre-SR frame; landmarks scale to
+        // the output dimensions. No face enhancer = SR path stays untouched.
+        if self.face.is_some() {
+            let strength = self.face_strength;
+            if let Some(face) = self.face.as_mut() {
+                face.enhance_frame(
+                    &prepared.rgb,
+                    width,
+                    height,
+                    &mut final_rgb,
+                    out_w,
+                    out_h,
+                    strength,
+                )
+                .with_context(|| "Face restoration failed")?;
+            }
+        }
 
         // Realism: blend the AI result back toward the original image and add
         // subtle film grain. The original is resized to output size only when
@@ -757,7 +789,52 @@ fn run_session_tensor(
     Ok(infer_ms)
 }
 
-fn build_session(model_path: &Path, directml_device_id: Option<i32>) -> Result<Session> {
+/// Load an ONNX session on the requested device, reusing the same
+/// session-option and DirectML device-selection logic as [`Engine::load`].
+/// Returns the session and its human-readable device label.
+pub(crate) fn load_session_on_device(
+    model_path: &Path,
+    device: Device,
+) -> Result<(Session, String)> {
+    match device {
+        Device::Cpu => Ok((build_session(model_path, None)?, "CPU".to_string())),
+        Device::DirectMl(device_id) => Ok((
+            build_session(model_path, Some(device_id))?,
+            format!("DirectML (device {device_id})"),
+        )),
+        Device::Auto => {
+            let gpus = match gpu::enumerate_gpus() {
+                Ok(gpus) => gpus,
+                Err(e) => {
+                    eprintln!("warning: could not list GPUs ({e:#}); using CPU");
+                    return Ok((build_session(model_path, None)?, "CPU".to_string()));
+                }
+            };
+            let Some(recommended) = gpu::recommended_gpu(&gpus) else {
+                eprintln!("warning: no DXGI adapter found; using CPU");
+                return Ok((build_session(model_path, None)?, "CPU".to_string()));
+            };
+            match build_session(model_path, Some(recommended.device_id)) {
+                Ok(session) => Ok((
+                    session,
+                    format!(
+                        "DirectML (device {}: {})",
+                        recommended.device_id, recommended.name
+                    ),
+                )),
+                Err(e) => {
+                    eprintln!(
+                        "warning: DirectML on GPU {} ({}) failed: {e:#}; falling back to CPU",
+                        recommended.device_id, recommended.name
+                    );
+                    Ok((build_session(model_path, None)?, "CPU".to_string()))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn build_session(model_path: &Path, directml_device_id: Option<i32>) -> Result<Session> {
     let env = shared_environment()?;
     // Maximum graph optimization for DirectML, sequential execution mode
     // (DirectML does not support concurrent Run() on one session), and no

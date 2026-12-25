@@ -19,10 +19,15 @@ USAGE:
   pixlift upscale --input <path> --output <path> --model <onnx_path>
                   [--scale 2|4] [--tile 0|256] [--overlap 16] [--gpu <id|auto|cpu>]
                   [--strength 0..100] [--grain 0..12]
+                  [--enhance-faces] [--face-strength 0.0..1.0]
   pixlift upscale-video --input <path> --output <path> --model <onnx_path>
                   [--scale 2|4] [--tile 0|256] [--overlap 16] [--gpu <id|auto|cpu>]
                   [--encoder auto|nvenc|hevc|x264] [--crf 18]
                   [--strength 0..100] [--grain 0..12]
+                  [--enhance-faces] [--face-strength 0.0..1.0]
+  pixlift models
+  pixlift download-model <model-id>
+  pixlift install-ffmpeg
   pixlift bench-video --input <path> --model <onnx_path>
                   [--frames 10] [--scale 2|4] [--tile 0|256|512] [--overlap 16]
                   [--gpu <id|auto|cpu>]
@@ -48,6 +53,10 @@ OPTIONS for upscale:
   --tile <pixels>    Model tile size (default: 256). 0 = Whole Frame
   --overlap <pixels> Tile overlap margin (default: 16)
   --gpu <id|auto|cpu> GPU adapter id from list-gpus, auto, or cpu (default: auto)
+  --enhance-faces    Optional YuNet + GFPGAN v1.4 face restoration after the
+                     SR upscale (needs the face pack in models/faces/)
+  --face-strength <0.0..1.0>
+                     Face blend strength (default: 0.60)
 
 OPTIONS for upscale-video:
   --input <path>     Input video (mp4, mkv, mov, webm, avi)
@@ -62,6 +71,10 @@ OPTIONS for upscale-video:
                     (default: auto; outputs over 4096 px use hevc_nvenc
                     when available, otherwise libx264)
   --crf <0..51>      Quality: lower is better (default: 18)
+  --enhance-faces    Optional YuNet + GFPGAN v1.4 face restoration after the
+                     SR upscale (needs the face pack in models/faces/)
+  --face-strength <0.0..1.0>
+                     Face blend strength (default: 0.60)
 
 OPTIONS for bench-video:
   --input <path>     Input video (mp4, mkv, mov, webm, avi)
@@ -96,6 +109,8 @@ struct UpscaleArgs {
     gpu: Device,
     strength: u32,
     grain: u32,
+    enhance_faces: bool,
+    face_strength: f32,
 }
 
 struct VideoArgs {
@@ -110,6 +125,8 @@ struct VideoArgs {
     crf: u32,
     strength: u32,
     grain: u32,
+    enhance_faces: bool,
+    face_strength: f32,
 }
 
 struct BenchArgs {
@@ -184,7 +201,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
         }
         "download-model" => {
             if args.len() != 2 {
-                return Err("Usage: pixlift-cli download-model <general-fp16|general-dn50|anime-v3>".to_string());
+                return Err("Usage: pixlift-cli download-model <model-id> (run `pixlift-cli models` for the list, including face-yunet and face-gfpgan)".to_string());
             }
             Ok(Command::DownloadModel { name: args[1].clone() })
         }
@@ -211,6 +228,8 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
     let mut gpu: Device = Device::Auto;
     let mut strength: u32 = 100;
     let mut grain: u32 = 0;
+    let mut enhance_faces = false;
+    let mut face_strength: f32 = 0.60;
 
     let mut i = 0;
     while i < args.len() {
@@ -224,6 +243,14 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
             Some((flag, value)) => (flag, Some(value.to_string())),
             None => (arg.as_str(), None),
         };
+        if flag == "--enhance-faces" {
+            if inline_value.is_some() {
+                return Err("--enhance-faces does not take a value".to_string());
+            }
+            enhance_faces = true;
+            i += 1;
+            continue;
+        }
         let takes_value = matches!(
             flag,
             "--input"
@@ -235,6 +262,7 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
                 | "--gpu"
                 | "--strength"
                 | "--grain"
+                | "--face-strength"
         );
         if !takes_value {
             return Err(format!("Unknown argument: {arg}"));
@@ -303,6 +331,14 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
                     return Err(format!("Invalid --grain value: {value} (expected 0..12)"));
                 }
             }
+            "--face-strength" => {
+                face_strength = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --face-strength value: {value} (expected 0.0..1.0)"))?;
+                if !face_strength.is_finite() || !(0.0..=1.0).contains(&face_strength) {
+                    return Err(format!("Invalid --face-strength value: {value} (expected 0.0..1.0)"));
+                }
+            }
             _ => unreachable!("flag list and match arms are kept in sync"),
         }
         i += 1;
@@ -328,6 +364,8 @@ fn parse_upscale_args(args: &[String]) -> std::result::Result<UpscaleArgs, Strin
         gpu,
         strength,
         grain,
+        enhance_faces,
+        face_strength,
     })
 }
 
@@ -343,6 +381,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
     let mut crf: u32 = 18;
     let mut strength: u32 = 100;
     let mut grain: u32 = 0;
+    let mut enhance_faces = false;
+    let mut face_strength: f32 = 0.60;
 
     let mut i = 0;
     while i < args.len() {
@@ -356,6 +396,14 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
             Some((flag, value)) => (flag, Some(value.to_string())),
             None => (arg.as_str(), None),
         };
+        if flag == "--enhance-faces" {
+            if inline_value.is_some() {
+                return Err("--enhance-faces does not take a value".to_string());
+            }
+            enhance_faces = true;
+            i += 1;
+            continue;
+        }
         let takes_value = matches!(
             flag,
             "--input"
@@ -369,6 +417,7 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
                 | "--crf"
                 | "--strength"
                 | "--grain"
+                | "--face-strength"
         );
         if !takes_value {
             return Err(format!("Unknown argument: {arg}"));
@@ -458,6 +507,14 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
                     return Err(format!("Invalid --grain value: {value} (expected 0..12)"));
                 }
             }
+            "--face-strength" => {
+                face_strength = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --face-strength value: {value} (expected 0.0..1.0)"))?;
+                if !face_strength.is_finite() || !(0.0..=1.0).contains(&face_strength) {
+                    return Err(format!("Invalid --face-strength value: {value} (expected 0.0..1.0)"));
+                }
+            }
             _ => unreachable!("flag list and match arms are kept in sync"),
         }
         i += 1;
@@ -485,6 +542,8 @@ fn parse_video_args(args: &[String]) -> std::result::Result<VideoArgs, String> {
         crf,
         strength,
         grain,
+        enhance_faces,
+        face_strength,
     })
 }
 
@@ -674,15 +733,50 @@ fn run_models() -> Result<()> {
             entry.filename
         );
     }
+    println!("\nFace pack (optional, stored in models/faces/):");
+    for entry in downloader::FACE_MODEL_CATALOG {
+        let installed = downloader::is_face_model_installed(entry);
+        println!(
+            "{}  {}  faces/{}",
+            if installed { "Installed" } else { "Missing   " },
+            entry.id,
+            entry.filename
+        );
+    }
     Ok(())
 }
 
 fn run_download_model(name: &str) -> Result<()> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    if let Some(entry) = downloader::FACE_MODEL_CATALOG.iter().find(|e| e.id == name) {
+        let result = downloader::download_face_model(entry, &cancel, |d, t| {
+            match t {
+                Some(total) if total > 0 => {
+                    let pct = d as f64 / total as f64 * 100.0;
+                    eprint!("\rDownloading {} ... {:.1}%", entry.filename, pct);
+                }
+                _ => {
+                    eprint!("\rDownloading {} ... {} bytes", entry.filename, d);
+                }
+            }
+        });
+        eprintln!();
+        let result = match result {
+            Ok(v) => v,
+            Err(e) => return Err(anyhow::anyhow!("{e:?}")),
+        };
+        return match result {
+            downloader::DownloadOutcome::Completed(path) => {
+                println!("Saved: {}", path.display());
+                Ok(())
+            }
+            downloader::DownloadOutcome::Cancelled => Err(anyhow::anyhow!("Download cancelled")),
+        };
+    }
     let entry = downloader::MODEL_CATALOG
         .iter()
         .find(|e| e.id == name)
         .ok_or_else(|| anyhow::anyhow!("Unknown model id: {name}"))?;
-    let cancel = std::sync::atomic::AtomicBool::new(false);
     let result = downloader::download_model(entry, &cancel, |d, t| {
         match t {
             Some(total) if total > 0 => {
@@ -813,6 +907,16 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
 
     let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
     println!("Device: {}", engine.device_label());
+    if args.enhance_faces {
+        let enhancer = pixlift::faces::FaceEnhancer::load(args.gpu)?;
+        println!(
+            "Face restoration: {} (strength {:.2})",
+            enhancer.device_label(),
+            args.face_strength
+        );
+        engine.set_face_strength(args.face_strength);
+        engine.set_face_enhancer(Some(enhancer));
+    }
 
     let result = {
         let mut progress = |done: usize, total: usize| {
@@ -917,6 +1021,16 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
 
     let mut engine = upscaler::Engine::load(&args.model, args.gpu)?;
     println!("Device: {}", engine.device_label());
+    if args.enhance_faces {
+        let enhancer = pixlift::faces::FaceEnhancer::load(args.gpu)?;
+        println!(
+            "Face restoration: {} (strength {:.2})",
+            enhancer.device_label(),
+            args.face_strength
+        );
+        engine.set_face_strength(args.face_strength);
+        engine.set_face_enhancer(Some(enhancer));
+    }
 
     let cancel = AtomicBool::new(false);
     let mut on_progress = |progress: video::VideoProgress| {
