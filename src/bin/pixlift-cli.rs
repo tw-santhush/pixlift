@@ -1120,9 +1120,9 @@ fn run_hq_status() -> Result<()> {
     println!("HQ dir: {}", dir.display());
     println!("Status: {:?}", status);
     if let Some(py) = pixlift::hq_engine::detect_python312() {
-        println!("Python 3.12: {}", py);
+        println!("Python: {}", py);
     } else {
-        println!("Python 3.12: missing");
+        println!("Python: missing (need 3.12 or 3.13, or uv)");
     }
     Ok(())
 }

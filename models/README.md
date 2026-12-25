@@ -138,7 +138,7 @@ cargo run -- upscale --input input.png --output out.png --model models/realesr-g
 PixLift can optionally call an external SeedVR2-3B engine installed on demand in
 `%LOCALAPPDATA%\PixLift\hq_engine\`. It is NOT bundled with `pixlift.exe`.
 
-- Upstream: https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler (v2.5.24), Apache-2.0.
+- Upstream: https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler (version 2.5.24, pinned commit f7362118d67db1045f4374428a0f5c814c7d0b7a; upstream has no v2.5.24 tag), Apache-2.0.
 - inference_cli.py has no audio handling; PixLift muxes original audio back via FFmpeg.
 
 Verified files:

@@ -69,27 +69,126 @@ pub fn hq_paths(dir: &Path) -> HqPaths {
     }
 }
 
-pub fn detect_python312() -> Option<String> {
-    for candidate in ["py -3.12", "python", "python3"] {
-        let mut parts = candidate.split_whitespace();
-        let prog = parts.next()?;
-        let mut cmd = Command::new(prog);
-        for a in parts {
-            cmd.arg(a);
+fn try_python_candidate(program: &str, prefix: &[&str]) -> Option<String> {
+    if program.trim().is_empty() {
+        return None;
+    }
+    let lower = program.to_lowercase();
+    if lower.contains("windowsapps") {
+        return None;
+    }
+    let mut cmd = Command::new(program);
+    for a in prefix {
+        cmd.arg(a);
+    }
+    cmd.arg("-c")
+        .arg("import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')");
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if v == "3.12" || v == "3.13" {
+                if prefix.is_empty() {
+                    return Some(program.to_string());
+                }
+                return Some(format!("{} {}", program, prefix.join(" ")));
+            }
         }
-        cmd.arg("-c").arg("import sys; print(sys.version_info.major, sys.version_info.minor)");
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let mut it = s.split_whitespace();
-                if let (Some(maj), Some(min)) = (it.next(), it.next()) {
-                    if maj == "3" && min.parse::<u32>().unwrap_or(0) >= 12 {
-                        return Some(candidate.to_string());
+    }
+    None
+}
+
+fn detect_uv() -> Option<PathBuf> {
+    // PATH first
+    if let Ok(out) = Command::new("uv").arg("--version").output() {
+        if out.status.success() {
+            return Some(PathBuf::from("uv"));
+        }
+    }
+    // where.exe uv
+    if let Ok(out) = Command::new("where.exe").arg("uv").output() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let p = line.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                if let Ok(o) = Command::new(&path).arg("--version").output() {
+                    if o.status.success() {
+                        return Some(path);
                     }
                 }
             }
         }
     }
+    // known user-local location
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(up).join(".local").join("bin").join("uv.exe");
+        if p.is_file() {
+            if let Ok(o) = Command::new(&p).arg("--version").output() {
+                if o.status.success() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_python312() -> Option<String> {
+    // 1. py launcher (3.12 then 3.13)
+    for ver in ["3.12", "3.13"] {
+        let arg = format!("-{}", ver);
+        if let Some(s) = try_python_candidate("py", &[&arg]) {
+            return Some(s);
+        }
+    }
+
+    // 2. where.exe python (skip WindowsApps stubs)
+    if let Ok(out) = Command::new("where.exe").arg("python").output() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let p = line.trim();
+            if p.is_empty() || p.to_lowercase().contains("windowsapps") {
+                continue;
+            }
+            if let Some(s) = try_python_candidate(p, &[]) {
+                return Some(s);
+            }
+        }
+    }
+
+    // 3. bare python / python3 on PATH
+    for name in ["python", "python3"] {
+        if let Some(s) = try_python_candidate(name, &[]) {
+            return Some(s);
+        }
+    }
+
+    // 4. standard Windows install locations
+    let mut globs: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        globs.push(PathBuf::from(&local).join("Programs").join("Python").join("Python312").join("python.exe"));
+        globs.push(PathBuf::from(&local).join("Programs").join("Python").join("Python313").join("python.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        globs.push(PathBuf::from(&pf).join("Python312").join("python.exe"));
+        globs.push(PathBuf::from(&pf).join("Python313").join("python.exe"));
+    }
+    globs.push(PathBuf::from("C:\\Python312\\python.exe"));
+    globs.push(PathBuf::from("C:\\Python313\\python.exe"));
+    for p in &globs {
+        if p.is_file() {
+            if let Some(s) = try_python_candidate(&p.to_string_lossy(), &[]) {
+                return Some(s);
+            }
+        }
+    }
+
+    // 5. uv fallback (auto-installs Python 3.12 into its own cache)
+    if detect_uv().is_some() {
+        return Some("uv (auto-installs Python 3.12)".to_string());
+    }
+
     None
 }
 
