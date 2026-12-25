@@ -184,7 +184,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP16",
         best_for: "Photos, everyday video, natural textures",
-        caution_note: Some("Best with HQ Engine (coming soon) for portraits"),
+        caution_note: Some("Switch to HQ (Faces/Photo) for portraits"),
     },
     ModelEntry {
         id: "general-dn50",
@@ -202,7 +202,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP32",
         best_for: "Live-action footage, compression, denoise",
-        caution_note: Some("Best with HQ Engine (coming soon) for portraits"),
+        caution_note: Some("Switch to HQ (Faces/Photo) for portraits"),
     },
     ModelEntry {
         id: "anime-v3",
@@ -238,7 +238,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP32",
         best_for: "Old photos, scans, soft video",
-        caution_note: Some("Best with HQ Engine (coming soon) for portraits"),
+        caution_note: Some("Switch to HQ (Faces/Photo) for portraits"),
     },
     ModelEntry {
         id: "ultrasharp-lite",

@@ -395,6 +395,8 @@ pub fn run_hq_job(
     let mut cmd = build_hq_command(&params);
     #[cfg(windows)]
     creation_flags(&mut cmd);
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONUNBUFFERED", "1");
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -403,10 +405,16 @@ pub fn run_hq_job(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
+    let stdout_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let stderr_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let so = stdout_lines.clone();
+    let se = stderr_lines.clone();
+
     let tx1 = progress.clone();
     let t1 = std::thread::spawn(move || {
         let r = BufReader::new(stdout);
         for line in r.lines().flatten() {
+            if let Ok(mut v) = so.lock() { v.push(line.clone()); }
             let _ = tx1.send(parse_progress_line(&line));
         }
     });
@@ -414,6 +422,7 @@ pub fn run_hq_job(
     let t2 = std::thread::spawn(move || {
         let r = BufReader::new(stderr);
         for line in r.lines().flatten() {
+            if let Ok(mut v) = se.lock() { v.push(line.clone()); }
             let _ = tx2.send(parse_progress_line(&line));
         }
     });
@@ -430,13 +439,40 @@ pub fn run_hq_job(
             Ok(Some(status)) => {
                 let _ = t1.join();
                 let _ = t2.join();
-                if status.success() {
-                    if params.is_video {
-                        let _ = remux_audio(&params.input, &params.output);
-                    }
-                    return Ok(params.output.clone());
+                let stdout_tail = {
+                    let v = stdout_lines.lock().unwrap();
+                    let start = v.len().saturating_sub(30);
+                    v[start..].join("\n")
+                };
+                let stderr_tail = {
+                    let v = stderr_lines.lock().unwrap();
+                    let start = v.len().saturating_sub(30);
+                    v[start..].join("\n")
+                };
+                let cmd_summary = build_hq_args(&params).join(" ");
+                if !status.success() {
+                    return Err(format!(
+                        "HQ engine exited with status {} (exit code: {}).\nCommand: {}\n--- stdout (tail) ---\n{}\n--- stderr (tail) ---\n{}",
+                        status,
+                        status.code().unwrap_or(-1),
+                        cmd_summary,
+                        stdout_tail,
+                        stderr_tail
+                    ));
                 }
-                return Err(format!("HQ engine exited with status {}", status));
+                if !params.output.is_file() {
+                    return Err(format!(
+                        "HQ engine finished but output file was not created: {}.\nCommand: {}\n--- stdout (tail) ---\n{}\n--- stderr (tail) ---\n{}",
+                        params.output.display(),
+                        cmd_summary,
+                        stdout_tail,
+                        stderr_tail
+                    ));
+                }
+                if params.is_video {
+                    let _ = remux_audio(&params.input, &params.output);
+                }
+                return Ok(params.output.clone());
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(e) => {

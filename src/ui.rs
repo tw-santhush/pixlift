@@ -530,6 +530,9 @@ enum BatchWorkerCmd {
         crf: u32,
         output_dir: Option<PathBuf>,
         items: Vec<QueueItem>,
+        engine_mode: crate::settings::EngineMode,
+        hq_model: crate::hq_engine::HqModel,
+        hq_dir: PathBuf,
     },
     Shutdown,
 }
@@ -837,6 +840,9 @@ fn spawn_batch_worker(
                     crf,
                     output_dir,
                     items,
+                    engine_mode,
+                    hq_model,
+                    hq_dir,
                 } => {
                     for item in items {
                         // Cooperative cancel check.
@@ -846,6 +852,39 @@ fn spawn_batch_worker(
                         let _ = msg_tx.send(BatchWorkerMsg::ItemStarted { id });
 
                         let result = (|| -> Result<PathBuf, String> {
+                            let is_hq = engine_mode == crate::settings::EngineMode::HqRealistic;
+                            if is_hq {
+                                let out_path = item.output_path.clone().unwrap_or_else(|| {
+                                    batch::build_batch_output_path(
+                                        &item.input_path,
+                                        item.kind,
+                                        4,
+                                        output_dir.as_deref(),
+                                        &HashSet::new(),
+                                    )
+                                });
+                                if let Some(parent) = out_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let is_video = matches!(item.kind, batch::MediaKind::Video);
+                                let params = crate::hq_engine::HqCommandParams {
+                                    python: hq_dir.join(".venv").join("Scripts").join("python.exe"),
+                                    script: hq_dir.join("repo").join("inference_cli.py"),
+                                    model_dir: hq_dir.join("models"),
+                                    input: item.input_path.clone(),
+                                    output: out_path.clone(),
+                                    model: hq_model,
+                                    vram_mb: 8192,
+                                    is_video,
+                                    target_resolution: target_resolution.short_side(),
+                                };
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                let (tx, _rx) = mpsc::channel();
+                                return match crate::hq_engine::run_hq_job(params, cancel, tx) {
+                                    Ok(out) => Ok(out),
+                                    Err(e) => Err(e),
+                                };
+                            }
                             let needs_load = match cached.as_ref() {
                                 Some((p, d, _)) => p != &model_path || *d != device,
                                 None => true,
@@ -1141,6 +1180,7 @@ struct SavedInfo {
 pub struct PixLiftApp {
     cmd_tx: Option<Sender<WorkerCmd>>,
     msg_rx: Receiver<WorkerMsg>,
+    msg_tx: Option<Sender<WorkerMsg>>,
     worker: Option<JoinHandle<()>>,
 
     gpus: Vec<GpuAdapter>,
@@ -1352,7 +1392,7 @@ impl PixLiftApp {
         let (media_tx, media_rx) = mpsc::channel::<MediaMsg>();
         let (batch_cmd_tx, batch_cmd_rx) = mpsc::channel::<BatchWorkerCmd>();
         let (batch_msg_tx, batch_msg_rx) = mpsc::channel::<BatchWorkerMsg>();
-        let (cmd_tx, worker, worker_error) = match spawn_worker(cmd_rx, msg_tx) {
+        let (cmd_tx, worker, worker_error) = match spawn_worker(cmd_rx, msg_tx.clone()) {
             Ok(handle) => (Some(cmd_tx), Some(handle), None),
             Err(error) => (
                 None,
@@ -1401,6 +1441,7 @@ impl PixLiftApp {
         Self {
             cmd_tx,
             msg_rx,
+            msg_tx: Some(msg_tx),
             worker,
             gpus,
             recommended_id,
@@ -2480,6 +2521,9 @@ impl PixLiftApp {
                 crf: self.crf,
                 output_dir: self.batch_output_dir.clone(),
                 items: items_to_run,
+                engine_mode: self.settings.engine_mode,
+                hq_model: self.settings.hq_model,
+                hq_dir: self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir),
             });
         }
         ctx.request_repaint();
@@ -2866,6 +2910,10 @@ impl PixLiftApp {
     }
 
     fn start_upscale(&mut self, ctx: &Context) {
+        if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+            self.start_hq_upscale(ctx);
+            return;
+        }
         let Some(original) = self.original.clone() else {
             return;
         };
@@ -2908,7 +2956,221 @@ impl PixLiftApp {
         }
     }
 
+    fn start_hq_upscale(&mut self, ctx: &Context) {
+        if self.original.is_none() {
+            return;
+        }
+        let Some(input_path) = self.input_path.clone() else {
+            self.error = Some("HQ upscale needs a saved input file.".to_string());
+            return;
+        };
+        let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+        let status = crate::hq_engine::detect_hq_status(&hq_dir);
+        if !matches!(status, crate::hq_engine::HqStatus::Ready(_)) {
+            self.error = Some("HQ Engine not installed. Open Model Manager to install.".to_string());
+            return;
+        }
+        let Some(msg_tx) = self.msg_tx.clone() else {
+            self.error = Some("The background worker is not available.".to_string());
+            return;
+        };
+
+        self.error = None;
+        self.saved = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancelling = false;
+        self.running = true;
+        self.video_job_running = false;
+        self.phase = Phase::LoadingModel;
+        self.progress_done = 0;
+        self.progress_total = 0;
+        self.started = Some(Instant::now());
+        self.last_elapsed = None;
+
+        let out_path = input_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(
+                "{}_hq.png",
+                input_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image")
+            ));
+
+        let cancel = self.cancel.clone();
+        let ctx_clone = ctx.clone();
+        let hq_model = self.settings.hq_model;
+        let target = self.target_resolution.short_side();
+        let vram_mb = active_device_vram(self.device, &self.gpus, self.recommended_id).unwrap_or(8192);
+        let params = crate::hq_engine::HqCommandParams {
+            python: hq_dir.join(".venv").join("Scripts").join("python.exe"),
+            script: hq_dir.join("repo").join("inference_cli.py"),
+            model_dir: hq_dir.join("models"),
+            input: input_path,
+            output: out_path.clone(),
+            model: hq_model,
+            vram_mb,
+            is_video: false,
+            target_resolution: target,
+        };
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let (ptx, _prx) = mpsc::channel::<String>();
+            let result = crate::hq_engine::run_hq_job(params, cancel.clone(), ptx);
+            match result {
+                Ok(out) => match image::open(&out) {
+                    Ok(img) => {
+                        let rgba = img.to_rgba8();
+                        let _ = msg_tx.send(WorkerMsg::Finished(Ok(UpscaleResult {
+                            image: rgba,
+                            device_label: format!("SEEDVR2-3B · {}", hq_model.label()),
+                            scale: 1,
+                            elapsed: started.elapsed(),
+                        })));
+                        ctx_clone.request_repaint();
+                    }
+                    Err(e) => {
+                        let _ = msg_tx.send(WorkerMsg::Finished(Err(format!(
+                            "HQ output load failed: {e}"
+                        ))));
+                        ctx_clone.request_repaint();
+                    }
+                },
+                Err(e) if e == "Cancelled" => {
+                    let _ = msg_tx.send(WorkerMsg::Cancelled);
+                    ctx_clone.request_repaint();
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(WorkerMsg::Finished(Err(e)));
+                    ctx_clone.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn start_hq_video_upscale(&mut self, ctx: &Context) {
+        let Some(info) = self.video.clone() else {
+            return;
+        };
+        let Some(input_path) = self.input_path.clone() else {
+            return;
+        };
+        let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+        let status = crate::hq_engine::detect_hq_status(&hq_dir);
+        if !matches!(status, crate::hq_engine::HqStatus::Ready(_)) {
+            self.error = Some("HQ Engine not installed. Open Model Manager to install.".to_string());
+            return;
+        }
+        let Some(msg_tx) = self.msg_tx.clone() else {
+            self.error = Some("The background worker is not available.".to_string());
+            return;
+        };
+
+        let plan = crate::settings::resolve_target_dims(info.width, info.height, self.target_resolution);
+        let out_w = plan.out_w;
+        let out_h = plan.out_h;
+
+        let file_name = default_video_output_name(Some(&input_path), plan.ai_scale);
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("MP4 video", &["mp4"])
+            .add_filter("MKV video", &["mkv"])
+            .add_filter("MOV video", &["mov"])
+            .set_file_name(file_name.as_str());
+        if let Some(parent) = input_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(output_path) = dialog.save_file() else {
+            return;
+        };
+        if let Err(error) = video::output_container(&output_path) {
+            self.error = Some(format!("{error:#}"));
+            return;
+        }
+        if output_path == input_path {
+            self.error = Some("Choose a different file name. The output cannot overwrite the input video.".to_string());
+            return;
+        }
+
+        self.error = None;
+        self.saved = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancelling = false;
+        self.running = true;
+        self.video_job_running = true;
+        self.phase = Phase::LoadingModel;
+        self.progress_done = 0;
+        self.progress_total = 0;
+        self.started = Some(Instant::now());
+        self.last_elapsed = None;
+        self.video_frame = 0;
+        self.video_total = 0;
+        self.video_fps = 0.0;
+        self.video_eta = None;
+        self.video_encoder_label = Some("SEEDVR2-3B".to_string());
+
+        let cancel = self.cancel.clone();
+        let ctx_clone = ctx.clone();
+        let hq_model = self.settings.hq_model;
+        let vram_mb = active_device_vram(self.device, &self.gpus, self.recommended_id).unwrap_or(8192);
+        let target = self.target_resolution.short_side();
+        let params = crate::hq_engine::HqCommandParams {
+            python: hq_dir.join(".venv").join("Scripts").join("python.exe"),
+            script: hq_dir.join("repo").join("inference_cli.py"),
+            model_dir: hq_dir.join("models"),
+            input: input_path,
+            output: output_path.clone(),
+            model: hq_model,
+            vram_mb,
+            is_video: true,
+            target_resolution: target,
+        };
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let (ptx, _prx) = mpsc::channel::<String>();
+            let result = crate::hq_engine::run_hq_job(params, cancel.clone(), ptx);
+            match result {
+                Ok(out) => {
+                    let (rw, rh) = if let Ok(tools) = crate::video::resolve_tools() {
+                        if let Ok(vinfo) = crate::video::probe_video(&tools, &out) {
+                            (vinfo.width, vinfo.height)
+                        } else {
+                            (out_w, out_h)
+                        }
+                    } else {
+                        (out_w, out_h)
+                    };
+                    let _ = msg_tx.send(WorkerMsg::VideoFinished(Ok(VideoDone {
+                        output_path: out,
+                        frames: 0,
+                        elapsed: started.elapsed(),
+                        encoder_label: "SEEDVR2-3B".to_string(),
+                        device_label: format!("SEEDVR2-3B · {}", hq_model.label()),
+                        out_w: rw,
+                        out_h: rh,
+                        scale: plan.ai_scale,
+                    })));
+                    ctx_clone.request_repaint();
+                }
+                Err(e) if e == "Cancelled" => {
+                    let _ = msg_tx.send(WorkerMsg::VideoCancelled);
+                    ctx_clone.request_repaint();
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(WorkerMsg::VideoFinished(Err(e)));
+                    ctx_clone.request_repaint();
+                }
+            }
+        });
+    }
+
     fn start_video_upscale(&mut self, ctx: &Context) {
+        if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+            self.start_hq_video_upscale(ctx);
+            return;
+        }
         let Some(info) = self.video.clone() else {
             return;
         };
@@ -3327,7 +3589,15 @@ impl PixLiftApp {
                     ui.painter().text(
                         Pos2::new(ui.cursor().min.x + cw, ui.cursor().min.y),
                         Align2::RIGHT_TOP,
-                        "FP16",
+                        if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                            let hq = match self.settings.hq_model {
+                                crate::hq_engine::HqModel::Q8 => "Q8_0",
+                                crate::hq_engine::HqModel::Q4 => "Q4_K_M",
+                            };
+                            format!("SEEDVR2 · {}", hq)
+                        } else {
+                            "FP16".to_string()
+                        },
                         theme::font_mono(11.5),
                         theme::PRIMARY,
                     );
@@ -3441,6 +3711,7 @@ impl PixLiftApp {
                 }
                 ui.add_space(4.0);
 
+                if self.settings.engine_mode == crate::settings::EngineMode::Fast {
                 // ---- MODEL
                 ui.label(
                     RichText::new("MODEL")
@@ -3630,6 +3901,7 @@ impl PixLiftApp {
                 }
 
                 ui.add_space(4.0);
+                }
 
                 // ---- OUTPUT QUALITY (target resolution presets)
                 ui.label(
@@ -3689,7 +3961,7 @@ impl PixLiftApp {
                         }
                     }
                 });
-                if let Some(line) = planned_output_line(
+                if let Some(mut line) = planned_output_line(
                     input_size,
                     self.target_resolution,
                     is_video,
@@ -3697,6 +3969,14 @@ impl PixLiftApp {
                     self.nvenc_ok,
                     self.hevc_nvenc_ok,
                 ) {
+                    if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                        if let Some(start) = line.find(" (via ") {
+                            if let Some(end_rel) = line[start..].find(')') {
+                                let end = start + end_rel + 1;
+                                line.replace_range(start..end, "");
+                            }
+                        }
+                    }
                     ui.label(
                         RichText::new(line)
                             .font(theme::font_mono(10.5))
@@ -3713,6 +3993,7 @@ impl PixLiftApp {
 
                 ui.add_space(4.0);
 
+                if self.settings.engine_mode == crate::settings::EngineMode::Fast {
                 // ---- TILE SIZE
                 ui.horizontal(|ui| {
                     styled_tooltip(
@@ -3984,9 +4265,11 @@ impl PixLiftApp {
                     )
                     .changed()
                     {
-                        self.crf = crf_f.round().clamp(CRF_MIN as f32, CRF_MAX as f32) as u32;
+                                                self.crf = crf_f.round().clamp(CRF_MIN as f32, CRF_MAX as f32) as u32;
                     }
                 }
+                }
+
             },
         );
 
@@ -4014,7 +4297,19 @@ impl PixLiftApp {
                 self.cancelling = true;
             }
         } else {
-            let can_upscale = self.original.is_some() && self.model.is_some();
+            let hq_ready = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+                matches!(crate::hq_engine::detect_hq_status(&hq_dir), crate::hq_engine::HqStatus::Ready(_))
+            } else {
+                true
+            };
+            let has_media = self.original.is_some() || self.video.is_some();
+            let can_upscale = has_media
+                && (if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                    hq_ready
+                } else {
+                    self.model.is_some()
+                });
             if is_video {
                 if theme::retro_button_ex(
                     ui,
@@ -4030,18 +4325,20 @@ impl PixLiftApp {
                     self.start_video_upscale(&ctx);
                 }
                 ui.add_space(6.0);
-                if theme::retro_button_ex(
-                    ui,
-                    can_upscale,
-                    "Preview Frame",
-                    theme::font_mono(12.5),
-                    ButtonStyle::TealOutline,
-                    Vec2::new(full_w, 32.0),
-                    3.0,
-                )
-                .clicked()
-                {
-                    self.start_upscale(&ctx);
+                if self.settings.engine_mode == crate::settings::EngineMode::Fast {
+                    if theme::retro_button_ex(
+                        ui,
+                        can_upscale,
+                        "Preview Frame",
+                        theme::font_mono(12.5),
+                        ButtonStyle::TealOutline,
+                        Vec2::new(full_w, 32.0),
+                        3.0,
+                    )
+                    .clicked()
+                    {
+                        self.start_upscale(&ctx);
+                    }
                 }
             } else {
                 if theme::retro_button_ex(
@@ -5344,7 +5641,7 @@ impl PixLiftApp {
                 }
             }
 
-            if !self.has_upscaled_output() && has_video {
+            if !self.has_upscaled_output() && has_video && self.settings.engine_mode == crate::settings::EngineMode::Fast {
                 if theme::retro_button_ex(
                     ui,
                     !self.running && !self.video_job_running,
@@ -6151,6 +6448,12 @@ impl eframe::App for PixLiftApp {
                             .unwrap_or_else(|| "CPU".to_string());
                         let right_text = if self.active_tab == AppTab::Boot {
                             format!("CREDITS {:02}", self.credits)
+                        } else if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                            let hq = match self.settings.hq_model {
+                                crate::hq_engine::HqModel::Q8 => "Q8_0",
+                                crate::hq_engine::HqModel::Q4 => "Q4_K_M",
+                            };
+                            format!("SEEDVR2 · {}", hq)
                         } else {
                             "DML FP16".to_string()
                         };
