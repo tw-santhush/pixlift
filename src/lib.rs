@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod batch;
 pub mod boot;
 pub mod crt;
@@ -9,5 +10,6 @@ pub mod theme;
 pub mod tiling;
 pub mod ui;
 pub mod upscaler;
+pub mod updater;
 pub mod video;
 pub mod wallpaper;

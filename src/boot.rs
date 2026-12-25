@@ -10,7 +10,7 @@ use crate::crt;
 use crate::settings::BenchmarkScore;
 use crate::theme::{self, ButtonStyle};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BootDiagnostics {
     pub app_version: String,
     pub gpu_label: String,
@@ -28,7 +28,36 @@ pub struct BootDiagnostics {
     pub checksum_label: String,
     pub is_retesting: bool,
     pub is_booting: bool,
+    pub sfx_enabled: bool,
+    pub coin_sheet_tex: Option<egui::TextureHandle>,
+    pub coin_door_tex: Option<egui::TextureHandle>,
+    pub coin_anim: Option<f32>,
     pub recent_scores: Vec<BenchmarkScore>,
+}
+
+/// `assets/coin_sheet.png` is a 5×4 grid (20 frames) of 160×160 px RGBA frames.
+pub const COIN_SHEET_COLS: usize = 5;
+pub const COIN_SHEET_ROWS: usize = 4;
+pub const COIN_SHEET_FRAMES: usize = COIN_SHEET_COLS * COIN_SHEET_ROWS;
+
+/// Normalized `[min_x, min_y, max_x, max_y]` regions in `assets/coin_door.png`
+/// (300×400 px), measured directly from the PNG pixels:
+/// - black coin slit: x = 146..153, y = 90..155
+/// - amber reject jewel: x = 123..175, y = 194..246
+pub const DOOR_SLIT_NORM: [f32; 4] = [0.4867, 0.2250, 0.5133, 0.3900];
+pub const DOOR_JEWEL_NORM: [f32; 4] = [0.4100, 0.4850, 0.5867, 0.6175];
+
+/// UV rectangle of frame `frame_idx` in the 5×4 coin sprite sheet.
+pub fn coin_sheet_uv(frame_idx: usize) -> egui::Rect {
+    let idx = frame_idx % COIN_SHEET_FRAMES;
+    let col = idx % COIN_SHEET_COLS;
+    let row = idx / COIN_SHEET_COLS;
+    let cw = 1.0 / COIN_SHEET_COLS as f32;
+    let ch = 1.0 / COIN_SHEET_ROWS as f32;
+    egui::Rect::from_min_max(
+        Pos2::new(col as f32 * cw, row as f32 * ch),
+        Pos2::new((col + 1) as f32 * cw, (row + 1) as f32 * ch),
+    )
 }
 
 #[derive(Default)]
@@ -38,6 +67,7 @@ pub struct BootActions {
     pub retest: bool,
     pub open_models: bool,
     pub skip_boot_changed: Option<bool>,
+    pub sfx_changed: Option<bool>,
 }
 
 /// Render Screen 1 full-width across `ui` (NO sidebar).
@@ -49,9 +79,6 @@ pub fn render(ui: &mut Ui, diag: &BootDiagnostics) -> BootActions {
     let footer_h = 34.0;
     let main_rect = Rect::from_min_max(full.min, Pos2::new(full.right(), (full.bottom() - footer_h).max(full.top() + 80.0)));
     let footer_rect = Rect::from_min_max(Pos2::new(full.left(), main_rect.bottom()), full.right_bottom());
-
-    // Paint phosphor grid backdrop across the entire Screen 1 main area.
-    theme::draw_phosphor_grid(ui.painter(), main_rect);
 
     // 20px outer padding, 20px column gap, two equal-height columns:
     // left fixed up to 440px (adapts cleanly down to 360px on narrow windows), right 1fr.
@@ -212,7 +239,17 @@ fn render_post_card(ui: &mut Ui, bounds: Rect, diag: &BootDiagnostics, actions: 
                 false,
             );
             diag_row(ui, "CRT SYNC // 60 HZ LOCK", "[OK]", theme::SUCCESS, false);
-            diag_row(ui, "AUDIO // VISUAL ONLY", "[READY]", theme::SUCCESS, false);
+            diag_row(
+                ui,
+                "AUDIO // SYNTH SFX",
+                if diag.sfx_enabled { "[READY]" } else { "[MUTED]" },
+                if diag.sfx_enabled {
+                    theme::SUCCESS
+                } else {
+                    theme::TEXT_MUTED
+                },
+                false,
+            );
         },
     );
 
@@ -281,17 +318,32 @@ fn render_post_card(ui: &mut Ui, bounds: Rect, diag: &BootDiagnostics, actions: 
                     .color(theme::SECONDARY),
             );
             let mut skip = diag.skip_boot;
-            if ui
-                .checkbox(
-                    &mut skip,
-                    RichText::new("Skip Boot Next Time")
-                        .font(theme::font_mono(12.0))
-                        .color(theme::TEXT_MUTED),
-                )
-                .changed()
-            {
-                actions.skip_boot_changed = Some(skip);
-            }
+            let mut sfx = diag.sfx_enabled;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if ui
+                    .checkbox(
+                        &mut skip,
+                        RichText::new("Skip Boot Next Time")
+                            .font(theme::font_mono(12.0))
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .changed()
+                {
+                    actions.skip_boot_changed = Some(skip);
+                }
+                if ui
+                    .checkbox(
+                        &mut sfx,
+                        RichText::new("SFX")
+                            .font(theme::font_mono(12.0))
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .changed()
+                {
+                    actions.sfx_changed = Some(sfx);
+                }
+            });
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let resp = theme::retro_button_ex(
@@ -405,138 +457,26 @@ fn render_coin_card(
         );
     });
 
-    // Vertically center the Coin Mech Box in the middle gap between marquee and scores.
+    // ---- Coin Door Bay: fills the middle band between marquee and scores.
     let scores_h = 104.0;
-    let mech_h = 158.0;
-    let avail_mid_top = ui.cursor().min.y + 12.0;
-    let avail_mid_bot = bounds.bottom() - scores_h - 14.0;
-    let mech_top = if avail_mid_bot - avail_mid_top > mech_h {
-        avail_mid_top + (avail_mid_bot - avail_mid_top - mech_h) * 0.5
-    } else {
-        avail_mid_top
-    };
-    let mech_rect = Rect::from_min_size(Pos2::new(bounds.left(), mech_top), Vec2::new(w, mech_h));
-
-    // ---- Center Coin Mech & Credit Display
+    let bay_top = ui.cursor().min.y + 12.0;
+    let bay_bottom = (bounds.bottom() - scores_h - 14.0).max(bay_top + 200.0);
+    let bay_rect = Rect::from_min_max(
+        Pos2::new(bounds.left(), bay_top),
+        Pos2::new(bounds.right(), bay_bottom),
+    );
     theme::draw_hard_card(
         ui.painter(),
-        mech_rect,
+        bay_rect,
         theme::SURFACE_LOWEST,
         theme::PRIMARY.gamma_multiply(0.85),
         2.0,
         2.0,
         3.0,
     );
-    let mech_inner = mech_rect.shrink(16.0);
-    let slot_box_w = 180.0_f32.min((mech_inner.width() * 0.34).max(120.0));
-    let slot_box_rect = Rect::from_min_size(mech_inner.min, Vec2::new(slot_box_w, mech_inner.height()));
-    theme::draw_hard_card(
-        ui.painter(),
-        slot_box_rect,
-        theme::SURFACE_CARD,
-        theme::OUTLINE_VARIANT,
-        2.0,
-        2.0,
-        0.0,
-    );
-    draw_token_slot_svg(ui.painter(), slot_box_rect, diag.credits > 0);
-
-    // Right controls beside the coin slot
-    let ctrl_left = slot_box_rect.right() + 20.0;
-    let ctrl_rect = Rect::from_min_max(Pos2::new(ctrl_left, mech_inner.top()), mech_inner.right_bottom());
-    let ctrl_ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(ctrl_rect)
-            .layout(egui::Layout::top_down(egui::Align::LEFT)),
-    );
-    let ctrl_w = ctrl_rect.width();
-    let top_bar_h = 40.0;
-    let top_bar_y = ctrl_rect.center().y - (top_bar_h + 14.0 + 44.0) * 0.5;
-    let bar_rect = Rect::from_min_size(Pos2::new(ctrl_rect.left(), top_bar_y), Vec2::new(ctrl_w, top_bar_h));
-    theme::draw_hard_card(
-        ctrl_ui.painter(),
-        bar_rect,
-        theme::SURFACE_CARD,
-        theme::OUTLINE_VARIANT,
-        1.0,
-        2.0,
-        0.0,
-    );
-
-    let blink_on = (time * 1.8).fract() < 0.55 || diag.credits > 0;
-    let (prompt, prompt_col) = if diag.is_booting {
-        ("BOOTING...", theme::SUCCESS)
-    } else if diag.credits > 0 {
-        ("PRESS 1P START", theme::SUCCESS)
-    } else {
-        ("INSERT COIN", theme::TERTIARY)
-    };
-    let eff_prompt_col = if blink_on {
-        prompt_col
-    } else {
-        prompt_col.gamma_multiply(0.75)
-    };
-    ctrl_ui.painter().text(
-        Pos2::new(bar_rect.left() + 12.0, bar_rect.center().y),
-        Align2::LEFT_CENTER,
-        prompt,
-        theme::font_display_bold(15.0),
-        eff_prompt_col,
-    );
-    ctrl_ui.painter().text(
-        Pos2::new(bar_rect.right() - 12.0, bar_rect.center().y),
-        Align2::RIGHT_CENTER,
-        format!("CREDIT {:02} / 09", diag.credits),
-        theme::font_mono(13.0),
-        theme::PRIMARY,
-    );
-
-    // Two equal side-by-side large buttons (height ~44px)
-    let btn_y = bar_rect.bottom() + 14.0;
-    let btn_gap = 12.0;
-    let btn_w = ((ctrl_w - btn_gap) * 0.5).max(80.0);
-    let btn_h = 44.0;
-
-    let coin_rect = Rect::from_min_size(Pos2::new(ctrl_rect.left(), btn_y), Vec2::new(btn_w, btn_h));
-    let mut coin_ui = ui.new_child(UiBuilder::new().max_rect(coin_rect));
-    if theme::retro_button_ex(
-        &mut coin_ui,
-        !diag.is_booting && diag.credits < 9,
-        "INSERT COIN",
-        theme::font_display_bold(14.0),
-        ButtonStyle::Amber,
-        Vec2::new(btn_w, btn_h),
-        3.0,
-    )
-    .clicked()
-    {
-        actions.insert_coin = true;
-    }
-
-    let start_rect = Rect::from_min_size(Pos2::new(coin_rect.right() + btn_gap, btn_y), Vec2::new(btn_w, btn_h));
-    let mut start_ui = ui.new_child(UiBuilder::new().max_rect(start_rect));
-    let start_enabled = diag.credits > 0 && !diag.is_booting;
-    let start_label = if diag.is_booting {
-        "BOOTING..."
-    } else {
-        "1P START"
-    };
-    if theme::retro_button_ex(
-        &mut start_ui,
-        start_enabled,
-        start_label,
-        theme::font_display_bold(14.0),
-        if start_enabled {
-            ButtonStyle::Teal
-        } else {
-            ButtonStyle::Dark
-        },
-        Vec2::new(btn_w, btn_h),
-        if start_enabled { 3.0 } else { 0.0 },
-    )
-    .clicked()
-    {
-        actions.start_1p = true;
+    let bay_inner = bay_rect.shrink(16.0);
+    if bay_inner.width() > 20.0 && bay_inner.height() > 20.0 {
+        draw_coin_door_bay(ui, bay_inner, diag, time, actions);
     }
 
     // ---- Bottom `TOP BENCHMARK SCORES` inset box
@@ -609,50 +549,334 @@ fn render_coin_card(
     }
 }
 
-/// Draw the exact `24×32` pixel SVG coin reject slot scaled 3× (`72×96px`),
-/// centered inside `container`, with `25¢ TOKEN SLOT` underneath.
-fn draw_token_slot_svg(painter: &Painter, container: Rect, armed: bool) {
-    let s = 3.0_f32;
-    let svg_w = 24.0 * s;
-    let svg_h = 32.0 * s;
-    let origin = Pos2::new(
-        container.center().x - svg_w * 0.5,
-        container.center().y - svg_h * 0.5 - 10.0,
+/// Two-column coin door bay: the embedded `coin_door.png` artwork on the left
+/// (`3:4` aspect) with pixel-aligned `25¢` jewel and slit chevron overlays,
+/// and the credit LED box plus stacked `INSERT COIN` / `1P START` buttons on
+/// the right. The coin-drop sprite animation draws on top of the artwork.
+fn draw_coin_door_bay(
+    ui: &mut Ui,
+    inner: Rect,
+    diag: &BootDiagnostics,
+    time: f64,
+    actions: &mut BootActions,
+) {
+    let painter = ui.painter().clone();
+    let door_h = inner.height().min(240.0).max(120.0);
+    let door_w = door_h * 0.75; // exact 3:4 aspect ratio
+    let door_base = Rect::from_center_size(
+        Pos2::new(inner.left() + door_w * 0.5, inner.center().y),
+        Vec2::new(door_w, door_h),
     );
-    let px = |x: f32, y: f32, w: f32, h: f32| {
-        Rect::from_min_size(Pos2::new(origin.x + x * s, origin.y + y * s), Vec2::new(w * s, h * s))
+
+    // Damped 2-3 px shake for the impact window (0.66..=0.75 s of the anim).
+    let shake = match diag.coin_anim {
+        Some(p) if p >= 0.66 => {
+            let q = ((p - 0.66) / 0.09).clamp(0.0, 1.0);
+            let amp = 3.0 * (1.0 - q);
+            Vec2::new((q * 52.0).sin() * amp, (q * 41.0).cos() * amp * 0.7)
+        }
+        _ => Vec2::ZERO,
     };
+    let door_rect = door_base.translate(shake);
 
-    // (2, 2, 20, 28) fill #151A1D, 2px stroke #5E7A82
-    let r1 = px(2.0, 2.0, 20.0, 28.0);
-    painter.rect_filled(r1, 0.0, theme::SURFACE_LOW);
-    painter.rect_stroke(r1, 0.0, Stroke::new(2.0, theme::OUTLINE), StrokeKind::Middle);
-
-    // (6, 5, 12, 8) fill #26181D, 1px stroke #B86B7E
-    let r2 = px(6.0, 5.0, 12.0, 8.0);
-    painter.rect_filled(r2, 0.0, theme::SECONDARY_CONTAINER);
-    painter.rect_stroke(r2, 0.0, Stroke::new(1.5, theme::SECONDARY), StrokeKind::Middle);
-
-    // (9, 7, 6, 4) fill #D4B46A (turns #74B87E when credits > 0!)
-    let indicator_color = if armed { theme::SUCCESS } else { theme::TERTIARY };
-    painter.rect_filled(px(9.0, 7.0, 6.0, 4.0), 0.0, indicator_color);
-
-    // (11, 15, 2, 9) fill #090B0C, 1px stroke #6BA8B8
-    let r4 = px(11.0, 15.0, 2.0, 9.0);
-    painter.rect_filled(r4, 0.0, theme::BG_OUTER);
-    painter.rect_stroke(r4, 0.0, Stroke::new(1.5, theme::PRIMARY), StrokeKind::Middle);
-
-    // (7, 26, 10, 2) fill #5E7A82
-    painter.rect_filled(px(7.0, 26.0, 10.0, 2.0), 0.0, theme::OUTLINE);
-
-    // Centered label `25¢ TOKEN SLOT` in #D49AA8 12px mono underneath
-    painter.text(
-        Pos2::new(container.center().x, origin.y + svg_h + 14.0),
-        Align2::CENTER_CENTER,
-        "25¢ TOKEN SLOT",
-        theme::font_mono(11.5),
-        theme::ON_SECONDARY_CONTAINER,
+    // Optional 2px #060809 drop shadow, then the door artwork sprite.
+    painter.rect_filled(
+        door_base.translate(Vec2::new(2.0, 2.0)),
+        2.0,
+        Color32::from_rgb(0x06, 0x08, 0x09),
     );
+    if let Some(tex) = diag.coin_door_tex.as_ref() {
+        painter.image(
+            tex.id(),
+            door_rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(door_rect, 2.0, theme::SURFACE_CARD);
+        painter.rect_stroke(
+            door_rect,
+            2.0,
+            Stroke::new(2.0, theme::OUTLINE),
+            StrokeKind::Inside,
+        );
+    }
+
+    let norm_rect = |n: [f32; 4]| -> Rect {
+        Rect::from_min_max(
+            Pos2::new(
+                door_rect.left() + n[0] * door_rect.width(),
+                door_rect.top() + n[1] * door_rect.height(),
+            ),
+            Pos2::new(
+                door_rect.left() + n[2] * door_rect.width(),
+                door_rect.top() + n[3] * door_rect.height(),
+            ),
+        )
+    };
+    let slit_rect = norm_rect(DOOR_SLIT_NORM);
+    let jewel_rect = norm_rect(DOOR_JEWEL_NORM);
+    let armed = diag.credits > 0;
+
+    // ---- Amber reject jewel: breathing warm glow when waiting, translucent
+    // phosphor-green overlay when armed.
+    if armed {
+        painter.rect_filled(
+            jewel_rect.expand(3.0),
+            4.0,
+            Color32::from_rgba_unmultiplied(0x74, 0xB8, 0x7E, 70),
+        );
+        painter.rect_filled(
+            jewel_rect,
+            3.0,
+            Color32::from_rgba_unmultiplied(0x74, 0xB8, 0x7E, 140),
+        );
+        painter.rect_stroke(
+            jewel_rect.expand(1.5),
+            3.5,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x9A, 0xE0, 0xA4, 150)),
+            StrokeKind::Outside,
+        );
+    } else {
+        let breath = ((time * 2.2).sin() * 0.5 + 0.5) as f32;
+        painter.rect_filled(
+            jewel_rect.expand(2.0 + breath * 2.0),
+            4.0,
+            Color32::from_rgba_unmultiplied(0xFF, 0xD9, 0x8A, (18.0 + 26.0 * breath) as u8),
+        );
+        painter.rect_filled(
+            jewel_rect,
+            3.0,
+            Color32::from_rgba_unmultiplied(0xFF, 0xE2, 0xA8, (10.0 + 18.0 * breath) as u8),
+        );
+    }
+
+    // Crisp centered `25¢` ink directly inside the amber jewel button.
+    let ink = if armed {
+        Color32::from_rgb(0x12, 0x26, 0x1A)
+    } else {
+        Color32::from_rgb(0x3A, 0x21, 0x08)
+    };
+    painter.text(
+        jewel_rect.center(),
+        Align2::CENTER_CENTER,
+        "25¢",
+        theme::font_display_bold((door_w * 0.078).max(10.0)),
+        ink,
+    );
+
+    // Tiny pulsing downward chevron above the black vertical coin slit.
+    if !armed {
+        let pulse = ((time * 2.4).sin() * 0.5 + 0.5) as f32;
+        let alpha = (110.0 + 130.0 * pulse) as u8;
+        let chev_len = (door_w * 0.085).max(7.0);
+        let cx = slit_rect.center().x;
+        let top = slit_rect.top() - door_h * 0.075 - pulse * 2.5;
+        let stroke = Stroke::new(
+            (door_w * 0.024).max(2.0),
+            Color32::from_rgba_unmultiplied(0xD4, 0xB4, 0x6A, alpha),
+        );
+        let left = Pos2::new(cx - chev_len, top);
+        let mid = Pos2::new(cx, top + chev_len * 0.85);
+        let right = Pos2::new(cx + chev_len, top);
+        painter.line_segment([left, mid], stroke);
+        painter.line_segment([right, mid], stroke);
+    }
+
+    // ---- Big coin-drop sprite animation on top of the artwork.
+    if let (Some(sheet), Some(p)) = (diag.coin_sheet_tex.as_ref(), diag.coin_anim) {
+        draw_coin_drop(&painter, door_rect, slit_rect, sheet, p);
+    }
+
+    // ---- Right column: recessed LED box + stacked chunky buttons.
+    let gap_x = 24.0;
+    let col_left = door_base.right() + gap_x;
+    let col_w = (inner.right() - col_left).max(40.0);
+    let led_h = 64.0;
+    let btn_h = 50.0;
+    let btn_gap = 12.0;
+    let content_h = led_h + 14.0 + btn_h + btn_gap + btn_h;
+    let content_top = (inner.center().y - content_h * 0.5).max(inner.top());
+
+    // Recessed LED box: `CREDIT 00 / 09` + crisp status label.
+    let led_rect = Rect::from_min_size(Pos2::new(col_left, content_top), Vec2::new(col_w, led_h));
+    painter.rect_filled(led_rect, 2.0, theme::SURFACE_CARD);
+    painter.rect_stroke(
+        led_rect,
+        2.0,
+        Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        StrokeKind::Inside,
+    );
+    let screen = led_rect.shrink2(Vec2::new(8.0, 7.0));
+    painter.rect_filled(screen, 1.0, theme::BG_OUTER);
+
+    let blink_on = (time * 1.8).fract() < 0.55 || armed;
+    let (prompt, prompt_col) = if diag.is_booting {
+        ("BOOTING...", theme::SUCCESS)
+    } else if armed {
+        ("PRESS 1P START", theme::SUCCESS)
+    } else {
+        ("INSERT COIN", theme::TERTIARY)
+    };
+    let eff_prompt_col = if blink_on {
+        prompt_col
+    } else {
+        prompt_col.gamma_multiply(0.75)
+    };
+    let credit_col = if armed { theme::SUCCESS } else { theme::TERTIARY };
+    painter.text(
+        Pos2::new(screen.left() + 10.0, screen.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        format!("CREDIT {:02} / 09", diag.credits),
+        theme::font_display_bold(17.0),
+        credit_col,
+    );
+    painter.text(
+        Pos2::new(screen.left() + 10.0, screen.center().y + 13.0),
+        Align2::LEFT_CENTER,
+        prompt,
+        theme::font_mono(11.0),
+        eff_prompt_col,
+    );
+
+    // Chunky stacked buttons filling the right column.
+    let coin_btn_rect = Rect::from_min_size(
+        Pos2::new(col_left, led_rect.bottom() + 14.0),
+        Vec2::new(col_w, btn_h),
+    );
+    let mut coin_ui = ui.new_child(UiBuilder::new().max_rect(coin_btn_rect));
+    if theme::retro_button_ex(
+        &mut coin_ui,
+        !diag.is_booting && diag.credits < 9,
+        "INSERT COIN",
+        theme::font_display_bold(17.0),
+        ButtonStyle::Amber,
+        Vec2::new(col_w, btn_h),
+        3.0,
+    )
+    .clicked()
+    {
+        actions.insert_coin = true;
+    }
+
+    let start_btn_rect = Rect::from_min_size(
+        Pos2::new(col_left, coin_btn_rect.bottom() + btn_gap),
+        Vec2::new(col_w, btn_h),
+    );
+    let mut start_ui = ui.new_child(UiBuilder::new().max_rect(start_btn_rect));
+    let start_enabled = armed && !diag.is_booting;
+    let start_label = if diag.is_booting {
+        "BOOTING..."
+    } else {
+        "1P START"
+    };
+    if theme::retro_button_ex(
+        &mut start_ui,
+        start_enabled,
+        start_label,
+        theme::font_display_bold(17.0),
+        if start_enabled {
+            ButtonStyle::Teal
+        } else {
+            ButtonStyle::Dark
+        },
+        Vec2::new(col_w, btn_h),
+        if start_enabled { 3.0 } else { 0.0 },
+    )
+    .clicked()
+    {
+        actions.start_1p = true;
+    }
+}
+
+/// Big coin-drop animation driven by `p` in `0.0..=1.0` over ~0.75 s:
+/// - Phase A (0.00–0.45): large spinning coin from `coin_sheet.png`
+///   (~140 px cell, ~125–135 px visual coin) centered above/in front of the slit.
+/// - Phase B (0.45–0.75): ease-in gravity drop aligned to the slit X center,
+///   X scale narrows edge-on and the coin is clipped at the black slit's
+///   bottom lip so it visibly drops inside the door.
+/// - Impact (0.68–0.75): 8 tiny amber/white pixel sparks from the slit lip
+///   plus a lip flash (the door shake is applied to the door draw rect).
+fn draw_coin_drop(
+    painter: &Painter,
+    door: Rect,
+    slit: Rect,
+    sheet: &egui::TextureHandle,
+    progress: f32,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    let cell = 140.0_f32;
+    let cx = slit.center().x;
+    let lip_y = slit.bottom();
+    let slit_top = slit.top();
+    const PHASE_A_END: f32 = 0.45;
+
+    if p < PHASE_A_END {
+        let q = (p / PHASE_A_END).clamp(0.0, 1.0);
+        let idx = ((q * COIN_SHEET_FRAMES as f32) as usize).min(COIN_SHEET_FRAMES - 1);
+        let smooth = q * q * (3.0 - 2.0 * q);
+        let cy = (slit_top - 6.0) + 12.0 * smooth;
+        let rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(cell, cell));
+        // Subtle warm halo behind the big spinning coin.
+        painter.rect_filled(
+            rect.expand(2.0),
+            6.0,
+            Color32::from_rgba_unmultiplied(0xFF, 0xD9, 0x8A, 18),
+        );
+        painter.image(sheet.id(), rect, coin_sheet_uv(idx), Color32::WHITE);
+    } else {
+        let q = ((p - PHASE_A_END) / (1.0 - PHASE_A_END)).clamp(0.0, 1.0);
+        let idx = ((p / PHASE_A_END) * COIN_SHEET_FRAMES as f32) as usize % COIN_SHEET_FRAMES;
+        let ease = q * q; // gravity ease-in
+        let start_y = slit_top + 6.0;
+        let end_y = lip_y + cell * 0.42;
+        let cy = start_y + (end_y - start_y) * ease;
+        let xt = q * q * (3.0 - 2.0 * q);
+        let target_w = slit.width().max(4.0);
+        let w = (cell + (target_w - cell) * xt).max(2.0);
+        let rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(w, cell));
+        // Clip strictly at the bottom lip of the black slit.
+        let clip = Rect::from_min_max(
+            Pos2::new(door.left() - cell, door.top() - cell),
+            Pos2::new(door.right() + cell, lip_y),
+        );
+        let cp = painter.with_clip_rect(clip);
+        cp.image(sheet.id(), rect, coin_sheet_uv(idx), Color32::WHITE);
+    }
+
+    // Impact: 8 tiny amber/white pixel sparks + lip flash (0.68..=0.75).
+    if p >= 0.68 {
+        let q = ((p - 0.68) / 0.07).clamp(0.0, 1.0);
+        let alpha = (((1.0 - q) * 255.0).clamp(0.0, 255.0)) as u8;
+        const SPARKS: [(f32, f32, bool); 8] = [
+            (-1.00, -1.25, true),
+            (-0.45, -1.50, false),
+            (0.00, -1.35, false),
+            (0.50, -1.55, true),
+            (1.05, -1.10, false),
+            (-0.85, -0.55, false),
+            (0.95, -0.45, false),
+            (0.20, -1.90, true),
+        ];
+        let dist = 10.0 + 26.0 * q;
+        let fall = 12.0 * q * q;
+        for (dx, dy, white) in SPARKS {
+            let pos = Pos2::new(cx + dx * dist, lip_y - 2.0 + dy * dist * 0.7 + fall);
+            let size = (if white { 3.0 } else { 2.5 } - q).max(1.5);
+            let col = if white {
+                Color32::from_rgba_unmultiplied(0xFF, 0xF2, 0xD0, alpha)
+            } else {
+                Color32::from_rgba_unmultiplied(0xD4, 0xB4, 0x6A, alpha)
+            };
+            painter.rect_filled(Rect::from_center_size(pos, Vec2::splat(size)), 0.0, col);
+        }
+        let flash = ((1.0 - q) * 150.0) as u8;
+        painter.rect_filled(
+            Rect::from_center_size(Pos2::new(cx, lip_y), Vec2::new(slit.width() + 6.0, 4.0)),
+            1.0,
+            Color32::from_rgba_unmultiplied(0xFF, 0xF2, 0xC4, flash),
+        );
+    }
 }
 
 fn render_footer(painter: &Painter, rect: Rect, diag: &BootDiagnostics) {
@@ -686,4 +910,66 @@ fn render_footer(painter: &Painter, rect: Rect, diag: &BootDiagnostics) {
             theme::TERTIARY
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_unit_rect(name: &str, r: egui::Rect) {
+        assert!(r.min.x >= 0.0, "{name} min.x < 0");
+        assert!(r.min.y >= 0.0, "{name} min.y < 0");
+        assert!(r.max.x <= 1.0, "{name} max.x > 1");
+        assert!(r.max.y <= 1.0, "{name} max.y > 1");
+        assert!(r.min.x < r.max.x, "{name} empty x");
+        assert!(r.min.y < r.max.y, "{name} empty y");
+    }
+
+    #[test]
+    fn coin_sheet_uv_stays_in_unit_range() {
+        for frame in [0usize, 4, 5, 19] {
+            assert_unit_rect("coin_sheet_uv", coin_sheet_uv(frame));
+        }
+    }
+
+    #[test]
+    fn coin_sheet_uv_grid_positions() {
+        let f0 = coin_sheet_uv(0);
+        assert_eq!((f0.min.x, f0.min.y), (0.0, 0.0));
+        assert!((f0.max.x - 0.2).abs() < 1e-6);
+        assert!((f0.max.y - 0.25).abs() < 1e-6);
+
+        // Frame 4: col 4, row 0.
+        let f4 = coin_sheet_uv(4);
+        assert!((f4.min.x - 0.8).abs() < 1e-6);
+        assert!(f4.min.y.abs() < 1e-6);
+        assert!((f4.max.x - 1.0).abs() < 1e-6);
+
+        // Frame 5: col 0, row 1.
+        let f5 = coin_sheet_uv(5);
+        assert!(f5.min.x.abs() < 1e-6);
+        assert!((f5.min.y - 0.25).abs() < 1e-6);
+
+        // Frame 19: col 4, row 3, bottom-right corner.
+        let f19 = coin_sheet_uv(19);
+        assert!((f19.min.x - 0.8).abs() < 1e-6);
+        assert!((f19.min.y - 0.75).abs() < 1e-6);
+        assert!((f19.max.x - 1.0).abs() < 1e-6);
+        assert!((f19.max.y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn coin_door_norm_rects_match_measured_pixels() {
+        // 300x400 px door: slit x=146..153, y=90..155; jewel x=123..175, y=194..246.
+        let s = DOOR_SLIT_NORM;
+        assert!((s[0] * 300.0 - 146.0).abs() < 0.5);
+        assert!((s[2] * 300.0 - 154.0).abs() < 0.5);
+        assert!((s[1] * 400.0 - 90.0).abs() < 0.5);
+        assert!((s[3] * 400.0 - 156.0).abs() < 0.5);
+        let j = DOOR_JEWEL_NORM;
+        assert!((j[0] * 300.0 - 123.0).abs() < 0.5);
+        assert!((j[2] * 300.0 - 176.0).abs() < 0.5);
+        assert!((j[1] * 400.0 - 194.0).abs() < 0.5);
+        assert!((j[3] * 400.0 - 247.0).abs() < 0.5);
+    }
 }

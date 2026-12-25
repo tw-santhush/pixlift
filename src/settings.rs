@@ -164,6 +164,12 @@ pub struct Settings {
     pub skip_boot_screen: bool,
     #[serde(default = "default_true")]
     pub crt_fx_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sfx_enabled: bool,
+    #[serde(default)]
+    pub last_update_check_unix: Option<u64>,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
     #[serde(default)]
     pub recent_scores: Vec<BenchmarkScore>,
 }
@@ -192,6 +198,9 @@ impl Default for Settings {
             batch_output_dir: None,
             skip_boot_screen: false,
             crt_fx_enabled: true,
+            sfx_enabled: true,
+            last_update_check_unix: None,
+            skipped_update_version: None,
             recent_scores: Vec::new(),
         }
     }
@@ -299,6 +308,9 @@ mod tests {
             batch_output_dir: Some(PathBuf::from("C:/out")),
             skip_boot_screen: true,
             crt_fx_enabled: false,
+            sfx_enabled: false,
+            last_update_check_unix: Some(1_700_000_000),
+            skipped_update_version: Some("v9.9.9".to_string()),
             recent_scores: vec![BenchmarkScore {
                 output_name: "a.png".to_string(),
                 resolution: "100x100".to_string(),
@@ -356,6 +368,9 @@ mod tests {
         let s = Settings::from_json(json);
         assert!(!s.skip_boot_screen);
         assert!(s.crt_fx_enabled);
+        assert!(s.sfx_enabled);
+        assert!(s.last_update_check_unix.is_none());
+        assert!(s.skipped_update_version.is_none());
         assert!(s.recent_scores.is_empty());
     }
 

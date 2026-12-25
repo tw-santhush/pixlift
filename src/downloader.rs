@@ -418,7 +418,7 @@ pub fn zip_entry_matches(entry_name: &str, target: &str) -> bool {
     path.file_name().and_then(|s| s.to_str()) == Some(target)
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()

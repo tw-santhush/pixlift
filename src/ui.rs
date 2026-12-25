@@ -23,18 +23,21 @@ use std::time::{Duration, Instant};
 use eframe::CreationContext;
 use egui::{
     Align, Align2, CentralPanel, Color32, ColorImage, ComboBox, Context, CornerRadius,
-    CursorIcon, Frame, Layout, Margin, Painter, Panel, Pos2, Rect, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
+    CursorIcon, Frame, Layout, LayerId, Margin, Order, Painter, Panel, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
 use image::imageops::FilterType;
 use image::RgbaImage;
 
+use crate::audio::{self, Sfx};
 use crate::batch::{self, BatchQueue, QueueItem, QueueStatus};
 use crate::crt;
 use crate::downloader;
 use crate::gpu::{self, GpuAdapter};
 use crate::theme::{self, ButtonStyle};
 use crate::upscaler::{self, Device, Engine, UpscaleOutcome};
+use crate::updater;
+use crate::wallpaper;
 use crate::video::{self, ResolvedEncoder, VideoEncoder, VideoInfo};
 
 
@@ -66,6 +69,11 @@ const TILE_OPTIONS: [usize; 6] = [0, 128, 256, 512, 768, 1024];
 /// Dedicated-VRAM threshold (MB) at or above which Whole Frame is the
 /// default tile choice.
 const WHOLE_FRAME_MIN_VRAM_MB: u64 = 6144;
+/// Coin-drop spin/drop animation duration in seconds (~0.75 s total:
+/// spin 0.00–0.45 s, gravity drop 0.45–0.75 s, impact 0.68–0.75 s).
+const COIN_ANIM_SECS: f32 = 0.75;
+/// CRT power-on wipe transition duration in seconds.
+const POWERON_SECS: f32 = 0.45;
 
 /// Tile Size dropdown label: `"Whole Frame"` for 0, otherwise `"<n> px"`.
 pub fn tile_option_label(tile: usize) -> String {
@@ -1084,6 +1092,33 @@ struct FfmpegInstallState {
     error: Option<String>,
 }
 
+struct UpdateCheckMsg {
+    result: Result<updater::ReleaseInfo, String>,
+    manual: bool,
+}
+
+struct UpdateInstallState {
+    active: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    downloaded: u64,
+    total: Option<u64>,
+    status: String,
+    result: Option<Result<updater::InstallOutcome, String>>,
+}
+
+impl Default for UpdateInstallState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            cancel: None,
+            downloaded: 0,
+            total: None,
+            status: String::new(),
+            result: None,
+        }
+    }
+}
+
 /// `Show in Explorer` button.
 #[derive(Clone)]
 struct SavedInfo {
@@ -1195,9 +1230,20 @@ pub struct PixLiftApp {
 
     active_tab: AppTab,
     credits: u8,
-    boot_transition_until: Option<Instant>,
+    coin_anim_start: Option<Instant>,
+    poweron_start: Option<Instant>,
     crt_exclude_rect: Option<Rect>,
     coin_tex: Option<TextureHandle>,
+    coin_sheet_tex: Option<TextureHandle>,
+    coin_door_tex: Option<TextureHandle>,
+    backdrop: wallpaper::CrtBackdrop,
+    update_check_tx: Sender<UpdateCheckMsg>,
+    update_check_rx: Receiver<UpdateCheckMsg>,
+    update_mgr: Arc<Mutex<UpdateInstallState>>,
+    available_update: Option<updater::ReleaseInfo>,
+    manual_update_status: Option<String>,
+    show_update_modal: bool,
+    update_modal_error: Option<String>,
     retest_rx: Option<Receiver<RetestResult>>,
     retest_started: Option<Instant>,
     startup_probe_rx: Option<Receiver<RetestResult>>,
@@ -1222,13 +1268,20 @@ impl PixLiftApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         configure_style(&cc.egui_ctx);
 
-        let coin_tex = (|| {
-            let bytes = include_bytes!("../assets/icon_256.png");
+        // Decode the embedded PNG assets once and upload each as a LINEAR
+        // texture so downscaled sprite art stays smooth without shimmer.
+        let load_asset_tex = |name: &str, bytes: &[u8]| -> Option<TextureHandle> {
             let img = image::load_from_memory(bytes).ok()?.to_rgba8();
             let size = [img.width() as usize, img.height() as usize];
-            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_flat_samples().as_slice());
-            Some(cc.egui_ctx.load_texture("pixlift_coin", color_image, egui::TextureOptions::default()))
-        })();
+            let color_image =
+                egui::ColorImage::from_rgba_unmultiplied(size, img.as_flat_samples().as_slice());
+            Some(cc.egui_ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+        };
+        let coin_tex = load_asset_tex("pixlift_coin", include_bytes!("../assets/icon_256.png"));
+        let coin_sheet_tex =
+            load_asset_tex("pixlift_coin_sheet", include_bytes!("../assets/coin_sheet.png"));
+        let coin_door_tex =
+            load_asset_tex("pixlift_coin_door", include_bytes!("../assets/coin_door.png"));
 
         let gpus = gpu::enumerate_gpus().unwrap_or_default();
         let recommended_id = gpu::recommended_gpu(&gpus).map(|gpu| gpu.device_id);
@@ -1236,7 +1289,26 @@ impl PixLiftApp {
             gpu::recommended_gpu(&gpus).map(|gpu| gpu.dedicated_vram_mb),
         );
         let models = discover_models();
-        let loaded_settings = crate::settings::load();
+        updater::cleanup_old_exe();
+        let mut loaded_settings = crate::settings::load();
+        let settings_snapshot = loaded_settings.clone();
+        let (update_check_tx, update_check_rx) = mpsc::channel::<UpdateCheckMsg>();
+        let now_unix = updater::now_unix();
+        if updater::should_check(loaded_settings.last_update_check_unix, now_unix) {
+            loaded_settings.last_update_check_unix = Some(now_unix);
+            let tx = update_check_tx.clone();
+            let check_ctx = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("pixlift-update-check".to_string())
+                .spawn(move || {
+                    let result = updater::fetch_latest_release();
+                    let _ = tx.send(UpdateCheckMsg {
+                        result,
+                        manual: false,
+                    });
+                    check_ctx.request_repaint();
+                });
+        }
 
         // Validate saved model path: keep it only if it still exists.
         let saved_model = loaded_settings
@@ -1414,12 +1486,23 @@ impl PixLiftApp {
             preview_presentation: PreviewPresentation::SplitCompare,
             drag_mode: None,
             settings: loaded_settings.clone(),
-            last_saved_settings: loaded_settings.clone(),
+            last_saved_settings: settings_snapshot,
             active_tab: if loaded_settings.skip_boot_screen { AppTab::Studio } else { AppTab::Boot },
             credits: 0,
-            boot_transition_until: None,
+            coin_anim_start: None,
+            poweron_start: None,
             crt_exclude_rect: None,
             coin_tex,
+            coin_sheet_tex,
+            coin_door_tex,
+            backdrop: wallpaper::CrtBackdrop::new(),
+            update_check_tx,
+            update_check_rx,
+            update_mgr: Arc::new(Mutex::new(UpdateInstallState::default())),
+            available_update: None,
+            manual_update_status: None,
+            show_update_modal: false,
+            update_modal_error: None,
             retest_rx: None,
             retest_started: None,
             startup_probe_rx: Some(probe_rx),
@@ -1827,6 +1910,9 @@ impl PixLiftApp {
                             result.elapsed.as_secs_f32(),
                         );
                     }
+                    if self.settings.sfx_enabled {
+                        audio::play(Sfx::JobDone);
+                    }
                     self.finish_run();
                     self.error = None;
                     self.saved = None;
@@ -1895,6 +1981,9 @@ impl PixLiftApp {
                             )),
                             output_size: Some((done.out_w, done.out_h, done.scale)),
                         });
+                        if self.settings.sfx_enabled {
+                            audio::play(Sfx::JobDone);
+                        }
                         self.finish_run();
                         self.error = None;
                     }
@@ -2001,6 +2090,9 @@ impl PixLiftApp {
             batch_output_dir: self.batch_output_dir.clone(),
             skip_boot_screen: self.settings.skip_boot_screen,
             crt_fx_enabled: self.settings.crt_fx_enabled,
+            sfx_enabled: self.settings.sfx_enabled,
+            last_update_check_unix: self.settings.last_update_check_unix,
+            skipped_update_version: self.settings.skipped_update_version.clone(),
             recent_scores: self.settings.recent_scores.clone(),
         }
     }
@@ -2296,6 +2388,12 @@ impl PixLiftApp {
                 }
                 Ok(BatchWorkerMsg::Finished) => {
                     self.batch_running = false;
+                    if self.batch_done > 0
+                        && !self.batch_cancel.load(Ordering::Relaxed)
+                        && self.settings.sfx_enabled
+                    {
+                        audio::play(Sfx::JobDone);
+                    }
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -2439,6 +2537,146 @@ impl PixLiftApp {
                 });
             });
         }
+    }
+
+    fn start_update_check(&mut self, ctx: &Context, manual: bool) {
+        let tx = self.update_check_tx.clone();
+        let repaint_ctx = ctx.clone();
+        if manual {
+            self.manual_update_status = Some("Checking for updates…".to_string());
+        }
+        let _ = std::thread::Builder::new()
+            .name("pixlift-update-check".to_string())
+            .spawn(move || {
+                let result = updater::fetch_latest_release();
+                let _ = tx.send(UpdateCheckMsg { result, manual });
+                repaint_ctx.request_repaint();
+            });
+    }
+
+    fn poll_updates(&mut self, ctx: &Context) {
+        loop {
+            match self.update_check_rx.try_recv() {
+                Ok(UpdateCheckMsg { result, manual }) => {
+                    match result {
+                        Ok(info) => {
+                            let newer = updater::is_newer_version(
+                                env!("CARGO_PKG_VERSION"),
+                                &info.tag_name,
+                            );
+                            if newer {
+                                if manual {
+                                    self.manual_update_status = Some(format!(
+                                        "Update available: {}",
+                                        info.tag_name
+                                    ));
+                                }
+                                self.available_update = Some(info);
+                            } else if manual {
+                                self.manual_update_status = Some(format!(
+                                    "Up to date (v{})",
+                                    env!("CARGO_PKG_VERSION")
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.manual_update_status =
+                                    Some(format!("Update check failed: {err}"));
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        // Install result handling.
+        let mut handled: Option<Result<updater::InstallOutcome, String>> = None;
+        {
+            let mut st = self.update_mgr.lock().unwrap();
+            if let Some(res) = st.result.take() {
+                st.active = false;
+                handled = Some(res);
+            }
+        }
+        if let Some(res) = handled {
+            match res {
+                Ok(updater::InstallOutcome::Installed { warning }) => {
+                    self.manual_update_status = Some(match warning {
+                        Some(w) => format!("Update installed. Restarting… ({w})"),
+                        None => "Update installed. Restarting…".to_string(),
+                    });
+                    self.show_update_modal = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(updater::InstallOutcome::ReadOnlyDir { releases_url }) => {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&releases_url)
+                        .spawn();
+                    self.update_modal_error = Some(format!(
+                        "Install folder is read-only (for example Program Files). No UAC elevation was requested. Opened the GitHub Releases page instead: {releases_url}"
+                    ));
+                }
+                Err(err) => {
+                    self.update_modal_error = Some(err);
+                }
+            }
+            ctx.request_repaint();
+        }
+        if self.update_mgr.lock().unwrap().active {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn start_update_install(&mut self, ctx: &Context) {
+        let Some(release) = self.available_update.clone() else {
+            return;
+        };
+        {
+            let mut st = self.update_mgr.lock().unwrap();
+            if st.active {
+                return;
+            }
+            st.active = true;
+            st.cancel = Some(Arc::new(AtomicBool::new(false)));
+            st.downloaded = 0;
+            st.total = None;
+            st.status = "Starting update…".to_string();
+            st.result = None;
+        }
+        self.update_modal_error = None;
+        let mgr = self.update_mgr.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let cancel = {
+                let st = mgr.lock().unwrap();
+                st.cancel
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+            };
+            let mut on_progress = |downloaded: u64, total: Option<u64>| {
+                if let Ok(mut st) = mgr.lock() {
+                    st.downloaded = downloaded;
+                    st.total = total;
+                }
+                repaint_ctx.request_repaint();
+            };
+            let mut on_status = |status: &str| {
+                if let Ok(mut st) = mgr.lock() {
+                    st.status = status.to_string();
+                }
+                repaint_ctx.request_repaint();
+            };
+            let result = updater::run_install(&release, &cancel, &mut on_progress, &mut on_status);
+            if let Ok(mut st) = mgr.lock() {
+                st.active = false;
+                st.result = Some(result.map_err(|e| e.to_string()));
+            }
+            repaint_ctx.request_repaint();
+        });
     }
 
     fn add_external_model(&mut self, path: PathBuf) {
@@ -3935,8 +4173,9 @@ impl PixLiftApp {
     // -------------------------------------------------------------- empty state
 
     fn empty_state_view(&mut self, ui: &mut Ui, ctx: &Context, rect: Rect) {
-        // Phosphor grid backdrop inside the clean monitor stage.
-        theme::draw_phosphor_grid(ui.painter(), rect);
+        // Live CRT backdrop on the empty dropzone ONLY (never over media).
+        let backdrop_enabled = self.settings.crt_fx_enabled;
+        self.backdrop.paint(ui.painter(), rect, backdrop_enabled);
 
         let box_w = 520.0_f32.min((rect.width() - 48.0).max(260.0));
         let box_h = 264.0_f32.min((rect.height() - 40.0).max(190.0));
@@ -4109,7 +4348,8 @@ impl PixLiftApp {
 
     fn queue_view(&mut self, ui: &mut Ui, ctx: &Context) {
         let full = ui.available_rect_before_wrap();
-        theme::draw_phosphor_grid(ui.painter(), full);
+        let backdrop_enabled = self.settings.crt_fx_enabled;
+        self.backdrop.paint(ui.painter(), full, backdrop_enabled);
 
         let mut inner_ui = ui.new_child(
             UiBuilder::new()
@@ -4545,19 +4785,7 @@ impl PixLiftApp {
     // -------------------------------------------------------------- boot view
 
     fn boot_view(&mut self, ui: &mut Ui, ctx: &Context) {
-        // Handle boot transition delay (~0.4s BOOTING... -> Studio).
-        let is_booting = if let Some(until) = self.boot_transition_until {
-            if Instant::now() >= until {
-                self.boot_transition_until = None;
-                self.active_tab = AppTab::Studio;
-                false
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
-                true
-            }
-        } else {
-            false
-        };
+        let is_booting = false;
 
         // Poll Re-Test result.
         if let Some(rx) = self.retest_rx.take() {
@@ -4572,6 +4800,9 @@ impl PixLiftApp {
                 } else {
                     "FAIL".to_string()
                 };
+                if self.rom_checksum_status == "PASS" && self.settings.sfx_enabled {
+                    audio::play(Sfx::PostPass);
+                }
                 self.rom_checksum_label = if res.model_ok {
                     "100% VERIFIED".to_string()
                 } else {
@@ -4617,8 +4848,21 @@ impl PixLiftApp {
             "FAIL".to_string()
         };
 
+        let coin_anim = if let Some(start) = self.coin_anim_start {
+            let elapsed = start.elapsed().as_secs_f32();
+            if elapsed >= COIN_ANIM_SECS {
+                self.coin_anim_start = None;
+                None
+            } else {
+                Some(elapsed / COIN_ANIM_SECS)
+            }
+        } else {
+            None
+        };
+        let coin_anim_active = coin_anim.is_some();
+
         let diag = crate::boot::BootDiagnostics {
-            app_version: "2.0.0".to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             gpu_label,
             gpu_is_real: recommended.is_some(),
             model_label: model_label_str,
@@ -4634,23 +4878,47 @@ impl PixLiftApp {
             checksum_label: self.rom_checksum_label.clone(),
             is_retesting: self.retest_rx.is_some(),
             is_booting,
+            sfx_enabled: self.settings.sfx_enabled,
+            coin_sheet_tex: self.coin_sheet_tex.clone(),
+            coin_door_tex: self.coin_door_tex.clone(),
+            coin_anim,
             recent_scores: self.settings.recent_scores.clone(),
         };
+
+        // Live CRT backdrop strictly behind the two Screen 1 cards.
+        let backdrop_enabled = self.settings.crt_fx_enabled;
+        let boot_rect = ui.available_rect_before_wrap();
+        self.backdrop.paint(ui.painter(), boot_rect, backdrop_enabled);
 
         let actions = crate::boot::render(ui, &diag);
 
         if actions.insert_coin && self.credits < 9 {
             self.credits += 1;
+            self.coin_anim_start = Some(Instant::now());
+            if self.settings.sfx_enabled {
+                audio::play(Sfx::CoinInsert);
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         if actions.start_1p && self.credits > 0 && !is_booting {
-            self.boot_transition_until = Some(Instant::now() + Duration::from_millis(400));
-            ctx.request_repaint_after(Duration::from_millis(50));
+            if self.settings.sfx_enabled {
+                audio::play(Sfx::StartGame);
+            }
+            self.poweron_start = Some(Instant::now());
+            self.active_tab = AppTab::Studio;
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         if actions.open_models {
             self.show_model_manager = true;
         }
         if let Some(skip) = actions.skip_boot_changed {
             self.settings.skip_boot_screen = skip;
+        }
+        if let Some(sfx) = actions.sfx_changed {
+            self.settings.sfx_enabled = sfx;
+        }
+        if coin_anim_active {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         if actions.retest && self.retest_rx.is_none() {
             let model_path = self.model.clone();
@@ -5491,6 +5759,7 @@ impl eframe::App for PixLiftApp {
         self.poll_downloads(&ctx);
         self.poll_batch(&ctx);
         self.poll_startup_probe();
+        self.poll_updates(&ctx);
         self.handle_dropped_files(&ctx);
 
         let outer_rect = ctx.content_rect();
@@ -5638,6 +5907,49 @@ impl eframe::App for PixLiftApp {
                     .clicked()
                     {
                         self.settings.crt_fx_enabled = !self.settings.crt_fx_enabled;
+                    }
+                    if theme::retro_button_ex(
+                        ui,
+                        true,
+                        "SFX",
+                        theme::font_mono(11.0),
+                        if self.settings.sfx_enabled {
+                            ButtonStyle::TealOutline
+                        } else {
+                            ButtonStyle::Dark
+                        },
+                        Vec2::new(46.0, 26.0),
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        self.settings.sfx_enabled = !self.settings.sfx_enabled;
+                    }
+                    if let Some(info) = self.available_update.clone() {
+                        let newer = updater::is_newer_version(
+                            env!("CARGO_PKG_VERSION"),
+                            &info.tag_name,
+                        );
+                        let skipped = self.settings.skipped_update_version.as_deref()
+                            == Some(info.tag_name.as_str());
+                        if newer && !skipped {
+                            let label = format!("UPDATE {}", info.tag_name);
+                            let w = (label.chars().count() as f32 * 6.8 + 20.0).clamp(96.0, 148.0);
+                            if theme::retro_button_ex(
+                                ui,
+                                true,
+                                &label,
+                                theme::font_mono(10.5),
+                                ButtonStyle::Amber,
+                                Vec2::new(w, 26.0),
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                self.update_modal_error = None;
+                                self.show_update_modal = true;
+                            }
+                        }
                     }
 
                     // Right: window chrome + telemetry pill (single right-to-left block).
@@ -5793,7 +6105,7 @@ impl eframe::App for PixLiftApp {
 
         // Track frame delta.
         let now = Instant::now();
-        let _dt = self
+        let dt = self
             .last_frame_time
             .map(|t| now.duration_since(t).as_secs_f32())
             .unwrap_or(0.016);
@@ -5901,8 +6213,18 @@ impl eframe::App for PixLiftApp {
             || self.playback_active
             || self.batch_running
             || self.model_mgr.lock().unwrap().active_id.is_some()
-            || self.ffmpeg_install.lock().unwrap().active;
+            || self.ffmpeg_install.lock().unwrap().active
+            || self.update_mgr.lock().unwrap().active;
         let focused = ctx.input(|i| i.focused);
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        // Backdrop freezes completely when CRT FX is off, a job/playback runs,
+        // or the window is unfocused/minimized.
+        let backdrop_active = self.settings.crt_fx_enabled
+            && !busy
+            && focused
+            && !minimized
+            && !self.playback_active;
+        self.backdrop.advance(dt, backdrop_active, &ctx);
         crt::paint_shell_overlay(
             &ctx,
             shell_rect,
@@ -5910,6 +6232,71 @@ impl eframe::App for PixLiftApp {
             self.settings.crt_fx_enabled,
             !busy && focused,
         );
+
+        // CRT power-on wipe: dark frame with a bright cyan/amber horizontal
+        // beam expanding vertically to reveal the Studio workspace.
+        let poweron_t = if let Some(start) = self.poweron_start {
+            let elapsed = start.elapsed().as_secs_f32();
+            if elapsed >= POWERON_SECS {
+                self.poweron_start = None;
+                None
+            } else {
+                Some(elapsed / POWERON_SECS)
+            }
+        } else {
+            None
+        };
+        if let Some(t) = poweron_t {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            let painter = ctx.layer_painter(LayerId::new(
+                Order::Foreground,
+                egui::Id::unique("crt_shell_overlay"),
+            ));
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let cy = shell_rect.center().y;
+            let half_h = shell_rect.height() * 0.5 * ease;
+            let top_y = cy - half_h;
+            let bot_y = cy + half_h;
+            if top_y > shell_rect.top() {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        shell_rect.left_top(),
+                        Pos2::new(shell_rect.right(), top_y),
+                    ),
+                    0.0,
+                    theme::BG_OUTER,
+                );
+            }
+            if bot_y < shell_rect.bottom() {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(shell_rect.left(), bot_y),
+                        shell_rect.right_bottom(),
+                    ),
+                    0.0,
+                    theme::BG_OUTER,
+                );
+            }
+            let cyan = Color32::from_rgb(0x5C, 0xCE, 0xE0);
+            let glow = Color32::from_rgba_unmultiplied(0x5C, 0xCE, 0xE0, 46);
+            let amber_glow = Color32::from_rgba_unmultiplied(0xD4, 0xB4, 0x6A, 38);
+            for y in [top_y, bot_y] {
+                if y >= shell_rect.top() - 1.0 && y <= shell_rect.bottom() + 1.0 {
+                    painter.line_segment(
+                        [Pos2::new(shell_rect.left(), y), Pos2::new(shell_rect.right(), y)],
+                        Stroke::new(10.0, glow),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(shell_rect.left(), y), Pos2::new(shell_rect.right(), y)],
+                        Stroke::new(4.0, amber_glow),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(shell_rect.left(), y), Pos2::new(shell_rect.right(), y)],
+                        Stroke::new(2.0, cyan),
+                    );
+                }
+            }
+        }
 
         // ============================================================
         // ROM // MODEL MANAGER WINDOW (preserving per-model HashMap errors)
@@ -6144,8 +6531,232 @@ impl eframe::App for PixLiftApp {
                     ui.add_space(6.0);
                 }
                     });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if theme::retro_button_ex(
+                        ui,
+                        true,
+                        "Check Updates",
+                        theme::font_mono(11.0),
+                        ButtonStyle::TealOutline,
+                        Vec2::new(118.0, 26.0),
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        self.start_update_check(&ctx, true);
+                    }
+                    if let Some(status) = &self.manual_update_status {
+                        ui.label(
+                            RichText::new(status.as_str())
+                                .font(theme::font_mono(10.5))
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
             });
             self.show_model_manager = open;
+        }
+
+        // ============================================================
+        // UPDATE // AVAILABLE MODAL (CRT-styled)
+        // ============================================================
+        if self.show_update_modal {
+            if let Some(info) = self.available_update.clone() {
+                let mut open = self.show_update_modal;
+                egui::Window::new(
+                    RichText::new("UPDATE // AVAILABLE")
+                        .font(theme::font_display(12.5))
+                        .color(theme::TERTIARY),
+                )
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(540.0)
+                .frame(
+                    Frame::new()
+                        .fill(theme::SURFACE_LOW)
+                        .stroke(Stroke::new(2.0, theme::PRIMARY))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::same(14)),
+                )
+                .show(&ctx, |ui| {
+                    ui.set_max_width(512.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "v{} → {}",
+                            env!("CARGO_PKG_VERSION"),
+                            info.tag_name
+                        ))
+                        .font(theme::font_display_bold(15.0))
+                        .color(theme::TERTIARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("RELEASE NOTES")
+                            .font(theme::font_mono(11.0))
+                            .color(theme::TEXT_MUTED),
+                    );
+                    theme::show_hard_card(
+                        ui,
+                        theme::SURFACE_LOWEST,
+                        theme::OUTLINE_VARIANT,
+                        1.0,
+                        2.0,
+                        0.0,
+                        Margin::same(8),
+                        |ui| {
+                            ui.set_min_width(480.0);
+                            ScrollArea::vertical()
+                                .id_salt("update_notes_scroll")
+                                .max_height(180.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let notes = if info.notes().trim().is_empty() {
+                                        "No release notes provided."
+                                    } else {
+                                        info.notes()
+                                    };
+                                    ui.label(
+                                        RichText::new(notes)
+                                            .font(theme::font_mono(11.0))
+                                            .color(theme::TEXT_MAIN),
+                                    );
+                                });
+                        },
+                    );
+                    ui.add_space(8.0);
+                    let (active, downloaded, total, status, cancel) = {
+                        let st = self.update_mgr.lock().unwrap();
+                        (
+                            st.active,
+                            st.downloaded,
+                            st.total,
+                            st.status.clone(),
+                            st.cancel.clone(),
+                        )
+                    };
+                    if active {
+                        let frac = match total {
+                            Some(t) if t > 0 => downloaded as f32 / t as f32,
+                            _ => 0.0,
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                .desired_width(ui.available_width())
+                                .fill(theme::TERTIARY)
+                                .show_percentage(),
+                        );
+                        ui.label(
+                            RichText::new(status.as_str())
+                                .font(theme::font_mono(10.5))
+                                .color(theme::TEXT_MUTED),
+                        );
+                        if theme::retro_button_ex(
+                            ui,
+                            true,
+                            "Cancel",
+                            theme::font_mono(11.5),
+                            ButtonStyle::RoseOutline,
+                            Vec2::new(90.0, 28.0),
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if let Some(err) = self.update_modal_error.clone() {
+                        ui.add_space(6.0);
+                        theme::show_hard_card(
+                            ui,
+                            ERROR_BG,
+                            ERROR_BORDER,
+                            1.5,
+                            2.0,
+                            0.0,
+                            Margin::same(8),
+                            |ui| {
+                                ui.set_max_width(480.0);
+                                ui.label(
+                                    RichText::new(err.as_str())
+                                        .font(theme::font_mono(10.5))
+                                        .color(ERROR_TEXT),
+                                );
+                            },
+                        );
+                    }
+                    ui.add_space(10.0);
+                    if !active {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            if theme::retro_button_ex(
+                                ui,
+                                true,
+                                "Download & Install",
+                                theme::font_mono(11.5),
+                                ButtonStyle::Amber,
+                                Vec2::new(150.0, 30.0),
+                                2.0,
+                            )
+                            .clicked()
+                            {
+                                self.start_update_install(&ctx);
+                            }
+                            if theme::retro_button_ex(
+                                ui,
+                                true,
+                                "Open Release Page",
+                                theme::font_mono(11.5),
+                                ButtonStyle::TealOutline,
+                                Vec2::new(146.0, 30.0),
+                                2.0,
+                            )
+                            .clicked()
+                            {
+                                let _ = std::process::Command::new("explorer.exe")
+                                    .arg(info.page_url())
+                                    .spawn();
+                            }
+                            if theme::retro_button_ex(
+                                ui,
+                                true,
+                                "Skip This Version",
+                                theme::font_mono(11.5),
+                                ButtonStyle::Dark,
+                                Vec2::new(140.0, 30.0),
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                self.settings.skipped_update_version =
+                                    Some(info.tag_name.clone());
+                                self.show_update_modal = false;
+                            }
+                            if theme::retro_button_ex(
+                                ui,
+                                true,
+                                "Later",
+                                theme::font_mono(11.5),
+                                ButtonStyle::Dark,
+                                Vec2::new(72.0, 30.0),
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                self.show_update_modal = false;
+                            }
+                        });
+                    }
+                });
+                self.show_update_modal = open && self.show_update_modal;
+            } else {
+                self.show_update_modal = false;
+            }
         }
 
         // Persist settings when they change.
