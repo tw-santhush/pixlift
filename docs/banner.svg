@@ -120,7 +120,7 @@
       <rect x="806" y="238" width="11" height="17" fill="#D4B46A" class="blink"/>
 
       <circle cx="846" cy="246" r="5" fill="#74B87E" class="pulse"/>
-      <text x="860" y="252" font-size="14" letter-spacing="1.2" fill="#74B87E">v2.2.0 READY</text>
+      <text x="860" y="252" font-size="14" letter-spacing="1.2" fill="#74B87E">v2.3.0 READY</text>
     </g>
   </g>
 </svg>

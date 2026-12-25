@@ -646,12 +646,17 @@ fn run_bench_video(args: BenchArgs) -> Result<()> {
             args.input.display()
         ));
     }
-    if !args.model.is_file() {
+    let model = crate::downloader::resolve_model_arg(&args.model.to_string_lossy())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if !model.is_file() {
         return Err(anyhow::anyhow!(
             "Model file not found: {}",
-            args.model.display()
+            model.display()
         ));
     }
+    // keep args.model consistent for downstream calls
+    let mut args = args;
+    args.model = model;
     let tools = video::resolve_tools().context("FFmpeg is required for video benchmarking")?;
     let info = video::probe_video(&tools, &args.input)?;
     let tile_label = if args.tile == 0 {
@@ -869,6 +874,7 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
             model: hq_model,
             vram_mb: 8192,
             is_video: false,
+            video_frames: None,
             target_resolution: target,
         };
         let handle = std::thread::spawn(move || {
@@ -892,7 +898,9 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
             args.input.display()
         ));
     }
-    let model = args.model.as_ref().ok_or_else(|| anyhow::anyhow!("Missing --model"))?;
+    let model_arg = args.model.as_ref().ok_or_else(|| anyhow::anyhow!("Missing --model"))?;
+    let model = crate::downloader::resolve_model_arg(&model_arg.to_string_lossy())
+        .map_err(|e| anyhow::anyhow!(e))?;
     if !model.is_file() {
         return Err(anyhow::anyhow!(
             "Model file not found: {}",
@@ -909,7 +917,7 @@ fn run_upscale(args: UpscaleArgs) -> Result<()> {
         input.height()
     );
 
-    let mut engine = upscaler::Engine::load(model, args.gpu)?;
+    let mut engine = upscaler::Engine::load(&model, args.gpu)?;
     println!("Device: {}", engine.device_label());
     let result = {
         let mut progress = |done: usize, total: usize| {
@@ -971,6 +979,7 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
             model: hq_model,
             vram_mb: 8192,
             is_video: true,
+            video_frames: None,
             target_resolution: 1080u32 * args.scale,
         };
         let handle = std::thread::spawn(move || {
@@ -994,7 +1003,9 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
             args.input.display()
         ));
     }
-    let model = args.model.as_ref().ok_or_else(|| anyhow::anyhow!("Missing --model"))?;
+    let model_arg = args.model.as_ref().ok_or_else(|| anyhow::anyhow!("Missing --model"))?;
+    let model = crate::downloader::resolve_model_arg(&model_arg.to_string_lossy())
+        .map_err(|e| anyhow::anyhow!(e))?;
     if !model.is_file() {
         return Err(anyhow::anyhow!(
             "Model file not found: {}",
@@ -1058,7 +1069,7 @@ fn run_upscale_video(args: VideoArgs) -> Result<()> {
         args.crf
     );
 
-    let mut engine = upscaler::Engine::load(model, args.gpu)?;
+    let mut engine = upscaler::Engine::load(&model, args.gpu)?;
     println!("Device: {}", engine.device_label());
     let cancel = AtomicBool::new(false);
     let mut on_progress = |progress: video::VideoProgress| {

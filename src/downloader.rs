@@ -126,6 +126,36 @@ pub fn entry_for_path(path: &std::path::Path) -> Option<&'static ModelEntry> {
     MODEL_CATALOG.iter().find(|e| e.filename == name)
 }
 
+/// Resolve a `--model` argument that may be either a file path or a catalog
+/// id/filename. Returns the existing file path when found.
+pub fn resolve_model_arg(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if path.is_file() {
+        return Ok(path);
+    }
+    // Try catalog id or filename.
+    let entry = MODEL_CATALOG
+        .iter()
+        .find(|e| e.id == value || e.filename == value);
+    let filename = entry.map(|e| e.filename).unwrap_or(value);
+    for dir in candidate_models_dirs() {
+        let candidate = dir.join(filename);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    // Also check CWD models.
+    let cwd = PathBuf::from("models").join(filename);
+    if cwd.is_file() {
+        return Ok(cwd);
+    }
+    Err(format!(
+        "Model not found: {} (download with `pixlift-cli download-model {}` or pass a full path)",
+        value,
+        entry.map(|e| e.id).unwrap_or(value)
+    ))
+}
+
 /// Plain-English description used for hover tooltips in the model dropdown.
 pub fn model_description(path: &std::path::Path) -> String {
     if let Some(entry) = entry_for_path(path) {
@@ -184,7 +214,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP16",
         best_for: "Photos, everyday video, natural textures",
-        caution_note: Some("Switch to HQ (Faces/Photo) for portraits"),
+        caution_note: Some("Switch to HQ (Photos/Stills) for portraits"),
     },
     ModelEntry {
         id: "general-dn50",
@@ -202,7 +232,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP32",
         best_for: "Live-action footage, compression, denoise",
-        caution_note: Some("Switch to HQ (Faces/Photo) for portraits"),
+        caution_note: Some("Switch to HQ (Photos/Stills) for portraits"),
     },
     ModelEntry {
         id: "anime-v3",
@@ -238,7 +268,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP32",
         best_for: "Old photos, scans, soft video",
-        caution_note: Some("Switch to HQ (Faces/Photo) for portraits"),
+        caution_note: Some("Switch to HQ (Photos/Stills) for portraits"),
     },
     ModelEntry {
         id: "ultrasharp-lite",
@@ -275,6 +305,24 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         precision_note: "FP32",
         best_for: "Stills, cleanup, dehalo, denoise, 3D/CGI, games",
         caution_note: Some("Harsh on soft faces; best for 3D/games"),
+    },
+    ModelEntry {
+        id: "clearreality-v1",
+        filename: "4x-ClearRealityV1.onnx",
+        display_name: "ClearReality V1 by Kim2091",
+        size_bytes: 1_904_717,
+        purpose: "Fast realistic 4x model for faces, hair and video (~1.9 MB).",
+        url: "https://huggingface.co/yuvraj108c/ComfyUI-Upscaler-Onnx/resolve/c30ea0bd9de80e3e343257c17c8970a328400f9d/4x-ClearRealityV1.onnx",
+        sha256: "58381c8df79457670dbb286d36921a044c506eacfe8826bbb6aefc644826f91a",
+        tier: ModelTier::Compact,
+        min_vram_mb: 2048,
+        recommended_vram_mb: 4096,
+        recommended_tile: None,
+        license_label: "CC-BY-NC-SA-4.0",
+        is_non_commercial: true,
+        precision_note: "FP32",
+        best_for: "Realistic faces, hair & video; softer natural output",
+        caution_note: Some("Non-commercial; avoid heavy grain/strong bokeh"),
     },
 ];
 
@@ -712,7 +760,13 @@ mod tests {
             assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
             assert!(names.insert(entry.filename));
         }
-        assert_eq!(MODEL_CATALOG.len(), 6);
+        assert_eq!(MODEL_CATALOG.len(), 7);
+        let cr = MODEL_CATALOG.iter().find(|e| e.id == "clearreality-v1").unwrap();
+        assert_eq!(cr.filename, "4x-ClearRealityV1.onnx");
+        assert_eq!(cr.sha256, "58381c8df79457670dbb286d36921a044c506eacfe8826bbb6aefc644826f91a");
+        assert_eq!(cr.size_bytes, 1_904_717);
+        assert_eq!(cr.tier, ModelTier::Compact);
+        assert!(cr.is_non_commercial);
         // Anime FP16 must point at the FP16 file, not the full-precision one.
         let anime = MODEL_CATALOG.iter().find(|e| e.id == "anime-v3").unwrap();
         assert!(anime.url.ends_with("model_fp16.onnx"));
@@ -726,6 +780,18 @@ mod tests {
         }
         assert_eq!(anime.tier, ModelTier::Compact);
         assert!(!anime.is_non_commercial);
+    }
+
+    #[test]
+    fn clearreality_v1_registry_entry() {
+        let cr = MODEL_CATALOG.iter().find(|e| e.id == "clearreality-v1").expect("clearreality-v1 missing");
+        assert_eq!(cr.filename, "4x-ClearRealityV1.onnx");
+        assert_eq!(cr.size_bytes, 1_904_717);
+        assert_eq!(cr.sha256, "58381c8df79457670dbb286d36921a044c506eacfe8826bbb6aefc644826f91a");
+        assert_eq!(cr.tier, ModelTier::Compact);
+        assert!(cr.is_non_commercial);
+        assert_eq!(cr.license_label, "CC-BY-NC-SA-4.0");
+        assert!(cr.url.contains("c30ea0bd9de80e3e343257c17c8970a328400f9d"));
     }
 
     #[test]

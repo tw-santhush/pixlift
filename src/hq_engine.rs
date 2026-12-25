@@ -236,6 +236,7 @@ pub struct HqCommandParams {
     pub model: HqModel,
     pub vram_mb: u64,
     pub is_video: bool,
+    pub video_frames: Option<u64>,
     pub target_resolution: u32,
 }
 
@@ -293,6 +294,17 @@ pub fn build_hq_args(p: &HqCommandParams) -> Vec<String> {
         args.push("1".to_string());
     }
 
+    // Memory-bounded streaming for long videos on low VRAM. Verified flag
+    // in inference_cli.py: --chunk_size N processes N frames per chunk and
+    // clears memory between chunks instead of holding all frames at once.
+    if p.is_video
+        && p.vram_mb <= 9 * 1024
+        && p.video_frames.map(|f| f > 120).unwrap_or(false)
+    {
+        args.push("--chunk_size".to_string());
+        args.push("100".to_string());
+    }
+
     args
 }
 
@@ -308,8 +320,250 @@ pub fn build_hq_command(p: &HqCommandParams) -> Command {
     cmd
 }
 
-pub fn parse_progress_line(line: &str) -> String {
-    line.trim().to_string()
+/// Parse a progress fraction in `0.0..=1.0` from a single HQ engine output
+/// line. Returns `None` when the line carries no numeric progress.
+///
+/// Recognised forms (case-insensitive):
+/// - `Encoding batch 4/21`, `Upscaling batch 4/21`, `Post-processing batch 4/21`,
+///   `chunk 4/21`, `Batch 4/21`;
+/// - tqdm bars such as `EulerSampler: 50%|####| 1/2 [00:10<00:10]` (percentage used
+///   only when no batch/chunk fraction is present on the same line);
+/// - bare `X/Y` ratios.
+pub fn parse_progress_line(line: &str) -> Option<f64> {
+    let cleaned = strip_ansi_codes(line);
+    let lower = cleaned.to_lowercase();
+
+    // Phase weights derived from measured wall-clock on wonka_3s.mp4:
+    // Phase 1 (encode) ~17%, Phase 2 (upscale) ~8%, Phase 3 (decode) ~75%.
+    let (base, span) = if lower.contains("encod") {
+        (0.02_f64, 0.16_f64)
+    } else if lower.contains("upscal") {
+        (0.18_f64, 0.10_f64)
+    } else if lower.contains("decod") {
+        (0.28_f64, 0.70_f64)
+    } else if lower.contains("post")
+        || lower.contains("saving")
+        || lower.contains("mux")
+        || lower.contains("phase 4")
+    {
+        (0.98_f64, 0.02_f64)
+    } else if lower.contains("chunk") {
+        (0.28_f64, 0.70_f64)
+    } else {
+        (0.0_f64, 1.0_f64)
+    };
+
+    // Prefer explicit batch/chunk numbering over tqdm percentages.
+    let batch_re = regex_lite_find_batch(&cleaned);
+    if let Some((a, b)) = batch_re {
+        if b > 0 {
+            let r = (a as f64 / b as f64).clamp(0.0, 1.0);
+            return Some((base + r * span).clamp(0.0, 1.0));
+        }
+    }
+
+    // tqdm percentage bar: scale within the detected phase when possible.
+    if let Some(pct) = parse_percent(&cleaned) {
+        return Some((base + (pct / 100.0) * span).clamp(0.0, 1.0));
+    }
+
+    // Generic X/Y ratio.
+    if let Some((a, b)) = parse_xy_ratio(&cleaned) {
+        if b > 0 {
+            let r = (a as f64 / b as f64).clamp(0.0, 1.0);
+            return Some((base + r * span).clamp(0.0, 1.0));
+        }
+    }
+
+    let _ = lower;
+    None
+}
+
+/// Alias kept for callers/tests that use the more explicit name.
+pub fn parse_progress_fraction(line: &str) -> Option<f64> {
+    parse_progress_line(line)
+}
+
+/// Alias kept for callers/tests that use the `hq_` prefix.
+pub fn hq_progress_fraction(line: &str) -> Option<f64> {
+    parse_progress_line(line)
+}
+
+fn parse_percent(input: &str) -> Option<f64> {
+    // Find a number immediately followed by '%'.
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            // walk backwards to collect digits/dot
+            let mut j = i;
+            while j > 0 && (bytes[j - 1].is_ascii_digit() || bytes[j - 1] == b'.') {
+                j -= 1;
+            }
+            if j < i {
+                if let Ok(s) = std::str::from_utf8(&bytes[j..i]) {
+                    if let Ok(v) = s.parse::<f64>() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn regex_lite_find_batch(input: &str) -> Option<(u64, u64)> {
+    let lower = input.to_lowercase();
+    // Look for keywords followed (anywhere) by X/Y.
+    let keywords = ["batch", "chunk", "encoding", "upscaling", "post-processing", "post processing"];
+    let has_keyword = keywords.iter().any(|k| lower.contains(k));
+    if !has_keyword {
+        // Still allow a bare "X/Y" only if it looks like a ratio with small-ish
+        // denominator? We handle generic separately; here require keyword.
+        return None;
+    }
+    parse_xy_ratio(input)
+}
+
+fn parse_xy_ratio(input: &str) -> Option<(u64, u64)> {
+    // Find first "digits / digits" occurrence.
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            // skip spaces
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    let num_start = start;
+                    let num_end = i;
+                    let mut k = j;
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    let a: u64 = input[num_start..num_end].parse().ok()?;
+                    let b: u64 = input[j..k].parse().ok()?;
+                    return Some((a, b));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Strip ANSI escape sequences (CSI and simple ESC) from a string.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{001b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&nc) = chars.peek() {
+                    chars.next();
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Split text on both `\r` and `\n`, strip ANSI, trim, drop empties.
+pub fn split_cr_lf_lines(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for chunk in input.split(|c| c == '\r' || c == '\n') {
+        let cleaned = strip_ansi_codes(chunk);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Path of the rolling log file for an HQ engine directory.
+pub fn hq_log_path(dir: &Path) -> PathBuf {
+    dir.join("last_run.log")
+}
+
+fn pump_hq_stream<R: std::io::Read + Send + 'static>(
+    reader: R,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    progress: std::sync::mpsc::Sender<String>,
+    log: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
+    tag: &str,
+) {
+    use std::io::Write;
+    let mut r = reader;
+    let mut buf = Vec::<u8>::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match r.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\r' || b == b'\n') {
+                    let chunk_bytes = buf[..pos].to_vec();
+                    buf.drain(..=pos);
+                    let text = String::from_utf8_lossy(&chunk_bytes);
+                    let cleaned = strip_ansi_codes(&text);
+                    let trimmed = cleaned.trim().to_string();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut v) = lines.lock() {
+                        v.push(trimmed.clone());
+                    }
+                    let _ = progress.send(trimmed.clone());
+                    if let Ok(mut guard) = log.lock() {
+                        if let Some(f) = guard.as_mut() {
+                            let _ = writeln!(f, "[{}] {}", tag, trimmed);
+                            let _ = f.flush();
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !buf.is_empty() {
+        let text = String::from_utf8_lossy(&buf);
+        let cleaned = strip_ansi_codes(&text);
+        let trimmed = cleaned.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Ok(mut v) = lines.lock() {
+                v.push(trimmed.clone());
+            }
+            let _ = progress.send(trimmed.clone());
+            if let Ok(mut guard) = log.lock() {
+                if let Some(f) = guard.as_mut() {
+                    let _ = writeln!(f, "[{}] {}", tag, trimmed);
+                    let _ = f.flush();
+                }
+            }
+        }
+    }
 }
 
 pub fn uninstall_hq_engine(dir: &Path) -> std::io::Result<()> {
@@ -337,6 +591,7 @@ mod tests {
             model,
             vram_mb: vram,
             is_video,
+            video_frames: None,
             target_resolution: 1080,
         }
     }
@@ -391,8 +646,65 @@ mod tests {
 
     #[test]
     fn parse_progress_no_panic() {
-        let _ = parse_progress_line("  some line  ");
-        let _ = parse_progress_line("");
+        assert_eq!(parse_progress_line("  some line  "), None);
+        assert_eq!(parse_progress_line(""), None);
+    }
+
+    #[test]
+    fn parse_progress_phase_ordering() {
+        let enc = parse_progress_line("Encoding batch 18/18").unwrap();
+        let up = parse_progress_line("Upscaling batch 1/18").unwrap();
+        let dec1 = parse_progress_line("Decoding batch 1/18").unwrap();
+        let dec18 = parse_progress_line("Decoding batch 18/18").unwrap();
+        assert!(enc < up, "enc {} up {}", enc, up);
+        assert!(up < dec1, "up {} dec1 {}", up, dec1);
+        assert!(dec1 < dec18, "dec1 {} dec18 {}", dec1, dec18);
+        assert!(dec18 <= 1.0);
+        assert!((enc - 0.18).abs() < 1e-6);
+        assert!((up - 0.19).abs() < 1e-2);
+        assert!((dec1 - 0.32).abs() < 1e-2);
+        assert!((dec18 - 0.98).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_real_inference_cli_progress_lines() {
+        // Real lines from last_run.log (inference_cli.py commit f736211).
+        let enc = parse_progress_line("[20:02:46.896] 🎨 Encoding batch 1/21").unwrap();
+        assert!((enc - (0.02 + 1.0 / 21.0 * 0.16)).abs() < 1e-9);
+        let up = parse_progress_line("[20:13:48.471] 🎬 Upscaling batch 4/21").unwrap();
+        assert!((up - (0.18 + 4.0 / 21.0 * 0.10)).abs() < 1e-9);
+        let post = parse_progress_line("[22:13:31.511] 📹 Post-processing batch 8/21").unwrap();
+        assert!((post - (0.98 + 8.0 / 21.0 * 0.02)).abs() < 1e-9);
+        // tqdm bar lines (stderr) use percentage.
+        let tq = parse_progress_line("EulerSampler:  50%|#####     | 1/2 [00:10<00:10, 10.0s/it]").unwrap();
+        assert!((tq - 0.5).abs() < 1e-9);
+        let tq100 = parse_progress_line("EulerSampler: 100%|##########| 1/1 [00:20<00:00, 20.69s/it]").unwrap();
+        assert!((tq100 - 1.0).abs() < 1e-9);
+        // Chunk lines.
+        let chunk = parse_progress_line("chunk 2/5").unwrap();
+        assert!((chunk - (0.28 + 2.0 / 5.0 * 0.70)).abs() < 1e-9);
+        // Non-progress lines return None.
+        assert_eq!(parse_progress_line("Loading model..."), None);
+        assert_eq!(parse_progress_line("[20:02:46.181] 🎬   Batch size: 5, Seed: 42, Channels: RGB"), None);
+    }
+
+    #[test]
+    fn hq_log_path_matches_run_hq_job_and_handles_spaces() {
+        let dir = std::path::PathBuf::from("C:\\Users\\Some User\\AppData\\Local\\PixLift\\hq engine");
+        let log = hq_log_path(&dir);
+        assert_eq!(log, dir.join("last_run.log"));
+        assert!(log.to_string_lossy().contains("hq engine"));
+        // run_hq_job writes to model_dir.parent()/last_run.log; model_dir is hq_dir/models.
+        let model_dir = dir.join("models");
+        let write_path = model_dir.parent().unwrap().join("last_run.log");
+        assert_eq!(log, write_path);
+    }
+
+    #[test]
+    fn split_cr_lf_handles_tqdm_and_ansi() {
+        let input = "Loading model...\r\u{001b}[32mBatch 1/10\u{001b}[0m\r\n50%|####|\rDone";
+        let lines = split_cr_lf_lines(input);
+        assert_eq!(lines, vec!["Loading model...", "Batch 1/10", "50%|####|", "Done"]);
     }
 }
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -416,9 +728,20 @@ pub fn run_hq_job(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     progress: std::sync::mpsc::Sender<String>,
 ) -> Result<PathBuf, String> {
-    use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     use std::sync::atomic::Ordering;
+
+    // Rolling log file: truncate/create immediately at job start so Open Log
+    // works even before the first output line. Create parent dirs if missing.
+    let log_dir = params
+        .model_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("last_run.log");
+    let log_file = std::fs::File::create(&log_path).ok();
+    let log_shared = std::sync::Arc::new(std::sync::Mutex::new(log_file));
 
     let mut cmd = build_hq_command(&params);
     #[cfg(windows)]
@@ -439,20 +762,14 @@ pub fn run_hq_job(
     let se = stderr_lines.clone();
 
     let tx1 = progress.clone();
+    let log1 = log_shared.clone();
     let t1 = std::thread::spawn(move || {
-        let r = BufReader::new(stdout);
-        for line in r.lines().flatten() {
-            if let Ok(mut v) = so.lock() { v.push(line.clone()); }
-            let _ = tx1.send(parse_progress_line(&line));
-        }
+        pump_hq_stream(stdout, so, tx1, log1, "stdout");
     });
     let tx2 = progress.clone();
+    let log2 = log_shared.clone();
     let t2 = std::thread::spawn(move || {
-        let r = BufReader::new(stderr);
-        for line in r.lines().flatten() {
-            if let Ok(mut v) = se.lock() { v.push(line.clone()); }
-            let _ = tx2.send(parse_progress_line(&line));
-        }
+        pump_hq_stream(stderr, se, tx2, log2, "stderr");
     });
 
     loop {

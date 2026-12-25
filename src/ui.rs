@@ -240,6 +240,48 @@ pub fn aspect_fit_rect(canvas: Rect, image_size: [u32; 2], padding: f32) -> Rect
 }
 
 /// Default "Save As…" file name: `<stem>_<scale>x.png`.
+/// Extract a sticky `Encode/ Upscale/ Decode X/Y` label from an HQ line.
+pub fn extract_hq_batch_label(line: &str) -> Option<String> {
+    let lower = line.to_lowercase();
+    let idx = lower.find("batch").or_else(|| lower.find("chunk"))?;
+    let rest = &line[idx..];
+    let mut nums = Vec::new();
+    let mut cur = String::new();
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else {
+            if !cur.is_empty() {
+                nums.push(cur.clone());
+                cur.clear();
+            }
+            if nums.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if !cur.is_empty() && nums.len() < 2 {
+        nums.push(cur);
+    }
+    if nums.len() < 2 {
+        return None;
+    }
+    let phase = if lower.contains("decod") {
+        "Decode"
+    } else if lower.contains("upscal") {
+        "Upscale"
+    } else if lower.contains("encod") {
+        "Encode"
+    } else if lower.contains("post") {
+        "Post"
+    } else if lower.contains("chunk") {
+        "Chunk"
+    } else {
+        "Batch"
+    };
+    Some(format!("{} {}/{}", phase, nums[0], nums[1]))
+}
+
 pub fn default_output_name(input_path: Option<&Path>, scale: u32) -> String {
     let stem = input_path
         .and_then(|path| path.file_stem())
@@ -877,6 +919,7 @@ fn spawn_batch_worker(
                                     model: hq_model,
                                     vram_mb: 8192,
                                     is_video,
+                                    video_frames: None,
                                     target_resolution: target_resolution.short_side(),
                                 };
                                 let cancel = Arc::new(AtomicBool::new(false));
@@ -1224,6 +1267,8 @@ pub struct PixLiftApp {
     cancelling: bool,
                 phase: Phase,
     hq_status_line: Option<String>,
+    hq_progress: Option<f32>,
+    hq_progress_label: Option<String>,
     progress_done: usize,
     progress_total: usize,
     cancel: Arc<AtomicBool>,
@@ -1497,6 +1542,8 @@ impl PixLiftApp {
             last_elapsed: None,
             device_label: None,
             hq_status_line: None,
+            hq_progress: None,
+            hq_progress_label: None,
             video: None,
             video_loading: None,
             media_gen: 0,
@@ -1605,6 +1652,18 @@ impl PixLiftApp {
                     }
                     self.video_loading = None;
                     self.video = Some(info.clone());
+                    // Videos default to the Fast engine; pick ClearRealityV1 if
+                    // installed so realistic video runs in a few minutes.
+                    if !self.running && !self.video_job_running {
+                        self.settings.engine_mode = crate::settings::EngineMode::Fast;
+                        let models = discover_models();
+                        if let Some(path) = models
+                            .into_iter()
+                            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("4x-ClearRealityV1.onnx"))
+                        {
+                            self.model = Some(path);
+                        }
+                    }
                     self.preview_time = info
                         .duration_secs
                         .map(|d| (d * 0.1).min(1.0))
@@ -1941,12 +2000,39 @@ impl PixLiftApp {
                     self.device_label = Some(label);
                 }
                 Ok(WorkerMsg::StatusLine(line)) => {
-                    self.hq_status_line = Some(line);
+                    // Override "Loading model…" as soon as any meaningful output
+                    // line arrives from inference_cli.py.
+                    self.hq_status_line = Some(line.clone());
+                    // parse_progress_line already applies phase weighting; just
+                    // keep the bar monotonic.
+                    if let Some(frac) = crate::hq_engine::parse_progress_line(&line) {
+                        let frac = frac as f32;
+                        let new = match self.hq_progress {
+                            Some(prev) if frac < prev => prev,
+                            _ => frac,
+                        };
+                        self.hq_progress = Some(new);
+                    }
+                    // Sticky batch label: only update when a batch/chunk line
+                    // arrives; keep the last label on non-progress lines.
+                    if let Some(label) = extract_hq_batch_label(&line) {
+                        self.hq_progress_label = Some(label);
+                    }
                 }
                 Ok(WorkerMsg::Progress(done, total)) => {
                     self.phase = Phase::Running;
                     self.progress_done = done;
                     self.progress_total = total;
+                    if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic && total > 0 {
+                        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                        // Phase weighting is already applied in StatusLine path;
+                        // here just keep monotonic max.
+                        let new = match self.hq_progress {
+                            Some(prev) if frac < prev => prev,
+                            _ => frac,
+                        };
+                        self.hq_progress = Some(new);
+                    }
                 }
                 Ok(WorkerMsg::Finished(Ok(result))) => {
                     let out_w = result.image.width();
@@ -2033,13 +2119,22 @@ impl PixLiftApp {
                             done.elapsed.as_secs_f32(),
                         );
                         self.saved = Some(SavedInfo {
-                            path: done.output_path,
+                            path: done.output_path.clone(),
                             detail: Some(format!(
                                 "{} frames ({})",
                                 done.frames, done.encoder_label
                             )),
                             output_size: Some((done.out_w, done.out_h, done.scale)),
                         });
+                        if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                            // Activate Split Compare / Output immediately, like
+                            // Fast video upscaling.
+                            self.upscaled_scale = done.scale;
+                            self.upscaled_output_dims = Some((done.out_w, done.out_h));
+                            self.upscaled_output_preset = Some(self.target_resolution);
+                            self.start_playback(done.output_path.clone(), false, &ctx);
+                            self.upscaled_scale = done.scale;
+                        }
                         if self.settings.sfx_enabled {
                             audio::play(Sfx::JobDone);
                         }
@@ -2942,6 +3037,8 @@ impl PixLiftApp {
         self.progress_done = 0;
         self.progress_total = 0;
         self.hq_status_line = None;
+        self.hq_progress = None;
+        self.hq_progress_label = None;
         self.started = Some(Instant::now());
         self.last_elapsed = None;
 
@@ -2997,6 +3094,10 @@ impl PixLiftApp {
         self.progress_done = 0;
         self.progress_total = 0;
         self.hq_status_line = None;
+        self.hq_progress = None;
+        self.hq_progress_label = None;
+        self.hq_progress = None;
+        self.hq_progress_label = None;
         self.started = Some(Instant::now());
         self.last_elapsed = None;
 
@@ -3025,6 +3126,7 @@ impl PixLiftApp {
             model: hq_model,
             vram_mb,
             is_video: false,
+            video_frames: None,
             target_resolution: target,
         };
 
@@ -3035,6 +3137,17 @@ impl PixLiftApp {
         let ctx_fwd = ctx_clone.clone();
         std::thread::spawn(move || {
             for line in prx {
+                let lower = line.to_lowercase();
+                if (lower.contains("batch") || lower.contains("chunk"))
+                    && lower.contains('/')
+                {
+                    if let Some(frac) = crate::hq_engine::parse_progress_line(&line) {
+                        let _ = msg_tx_fwd.send(WorkerMsg::Progress(
+                            (frac * 1000.0).round() as usize,
+                            1000,
+                        ));
+                    }
+                }
                 let _ = msg_tx_fwd.send(WorkerMsg::StatusLine(line));
                 ctx_fwd.request_repaint();
             }
@@ -3098,7 +3211,13 @@ impl PixLiftApp {
         let out_w = plan.out_w;
         let out_h = plan.out_h;
 
-        let file_name = default_video_output_name(Some(&input_path), plan.ai_scale);
+        let stem = input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("video");
+        let file_name = format!("{}_hq.mp4", stem);
         let mut dialog = rfd::FileDialog::new()
             .add_filter("MP4 video", &["mp4"])
             .add_filter("MKV video", &["mkv"])
@@ -3129,6 +3248,10 @@ impl PixLiftApp {
         self.progress_done = 0;
         self.progress_total = 0;
         self.hq_status_line = None;
+        self.hq_progress = None;
+        self.hq_progress_label = None;
+        self.hq_progress = None;
+        self.hq_progress_label = None;
         self.started = Some(Instant::now());
         self.last_elapsed = None;
         self.video_frame = 0;
@@ -3142,6 +3265,7 @@ impl PixLiftApp {
         let hq_model = self.settings.hq_model;
         let vram_mb = active_device_vram(self.device, &self.gpus, self.recommended_id).unwrap_or(8192);
         let target = self.target_resolution.short_side();
+        let video_info = info.clone();
         let params = crate::hq_engine::HqCommandParams {
             python: hq_dir.join(".venv").join("Scripts").join("python.exe"),
             script: hq_dir.join("repo").join("inference_cli.py"),
@@ -3151,6 +3275,7 @@ impl PixLiftApp {
             model: hq_model,
             vram_mb,
             is_video: true,
+            video_frames: info.estimated_frames,
             target_resolution: target,
         };
 
@@ -3161,6 +3286,17 @@ impl PixLiftApp {
         let ctx_fwd = ctx_clone.clone();
         std::thread::spawn(move || {
             for line in prx {
+                let lower = line.to_lowercase();
+                if (lower.contains("batch") || lower.contains("chunk"))
+                    && lower.contains('/')
+                {
+                    if let Some(frac) = crate::hq_engine::parse_progress_line(&line) {
+                        let _ = msg_tx_fwd.send(WorkerMsg::Progress(
+                            (frac * 1000.0).round() as usize,
+                            1000,
+                        ));
+                    }
+                }
                 let _ = msg_tx_fwd.send(WorkerMsg::StatusLine(line));
                 ctx_fwd.request_repaint();
             }
@@ -3177,15 +3313,20 @@ impl PixLiftApp {
                     } else {
                         (out_w, out_h)
                     };
+                    let actual_scale = if video_info.width > 0 {
+                        ((rw as f64 / video_info.width as f64).round().max(1.0)) as u32
+                    } else {
+                        plan.ai_scale
+                    };
                     let _ = msg_tx.send(WorkerMsg::VideoFinished(Ok(VideoDone {
                         output_path: out,
-                        frames: 0,
+                        frames: video_info.estimated_frames.unwrap_or(0),
                         elapsed: started.elapsed(),
                         encoder_label: "SEEDVR2-3B".to_string(),
                         device_label: format!("SEEDVR2-3B · {}", hq_model.label()),
                         out_w: rw,
                         out_h: rh,
-                        scale: plan.ai_scale,
+                        scale: actual_scale,
                     })));
                     ctx_clone.request_repaint();
                 }
@@ -3659,7 +3800,7 @@ impl PixLiftApp {
                     if theme::retro_button_ex(
                         ui,
                         true,
-                        "Fast (3D/Anime)",
+                        "Fast (Video/3D)",
                         theme::font_mono(10.5),
                         if is_fast { ButtonStyle::Amber } else { ButtonStyle::Dark },
                         Vec2::new((cw - 6.0) / 2.0, 24.0),
@@ -3673,7 +3814,7 @@ impl PixLiftApp {
                     if theme::retro_button_ex(
                         ui,
                         true,
-                        "HQ (Faces/Photo)",
+                        "HQ (Photos/Stills)",
                         theme::font_mono(10.5),
                         if is_hq { ButtonStyle::Amber } else { ButtonStyle::Dark },
                         Vec2::new((cw - 6.0) / 2.0, 24.0),
@@ -3717,10 +3858,40 @@ impl PixLiftApp {
                         }
                     });
                     ui.label(
-                        RichText::new("SeedVR2-3B generative restore — best for low-res portraits & real video. Slower (sec/image).")
+                        RichText::new("SeedVR2-3B generative restore — best for portraits/photos (~30 s) and short 720p clips. VAE decoding makes 2K/4K and full videos very slow on 8 GB VRAM; use Fast for everyday video.")
                             .font(theme::font_mono(10.0))
                             .color(theme::TEXT_MUTED),
                     );
+                    if self.video.is_some() {
+                        ui.add_space(4.0);
+                        ui.group(|ui| {
+                            ui.label(
+                                RichText::new("HQ (SeedVR2) is best for still photos — video can take ~25–30 min per 3 s on 8 GB VRAM. Use Fast (ClearRealityV1) for realistic video (~3–4 min per min).")
+                                    .font(theme::font_mono(10.0))
+                                    .color(Color32::from_rgb(0xD4, 0xB4, 0x6A)),
+                            );
+                            if theme::retro_button_ex(
+                                ui,
+                                true,
+                                "Switch to Fast",
+                                theme::font_mono(10.0),
+                                ButtonStyle::Amber,
+                                Vec2::new(cw - 8.0, 22.0),
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                self.settings.engine_mode = crate::settings::EngineMode::Fast;
+                                let models = discover_models();
+                                if let Some(path) = models
+                                    .into_iter()
+                                    .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("4x-ClearRealityV1.onnx"))
+                                {
+                                    self.model = Some(path);
+                                }
+                            }
+                        });
+                    }
                     let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
                     let hq_status = crate::hq_engine::detect_hq_status(&hq_dir);
                     if !matches!(hq_status, crate::hq_engine::HqStatus::Ready(_)) {
@@ -4024,6 +4195,30 @@ impl PixLiftApp {
                             .font(theme::font_mono(10.5))
                             .color(theme::TEXT_MUTED),
                     );
+                    if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                        ui.label(
+                            RichText::new("1× 4K HQ video runs very slowly (can exceed 1–2 h on 8 GB VRAM) with minimal visible gain.")
+                                .font(theme::font_mono(10.5))
+                                .color(Color32::from_rgb(0xD4, 0xB4, 0x6A)),
+                        );
+                    }
+                }
+
+                // Long-video warning in HQ mode (non-blocking).
+                if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic
+                    && is_video
+                {
+                    let frames = self.video.as_ref().and_then(|v| v.estimated_frames).unwrap_or(0);
+                    if frames > 150 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Long video ({} frames): SeedVR2 HQ can take 30–120+ min on 8 GB VRAM. Test a 3 s clip or use Q4_K_M first.",
+                                frames
+                            ))
+                            .font(theme::font_mono(10.5))
+                            .color(Color32::from_rgb(0xD4, 0xB4, 0x6A)),
+                        );
+                    }
                 }
 
                 ui.add_space(4.0);
@@ -4490,6 +4685,26 @@ impl PixLiftApp {
                     {
                         ui.ctx().copy_text(error.clone());
                     }
+                    if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                        let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+                        let log_path = crate::hq_engine::hq_log_path(&hq_dir);
+                        if theme::retro_button_ex(
+                            ui,
+                            true,
+                            "Open Log",
+                            theme::font_mono(11.0),
+                            ButtonStyle::Dark,
+                            Vec2::new(92.0, 24.0),
+                            0.0,
+                        )
+                        .on_hover_text(log_path.display().to_string())
+                        .clicked()
+                        {
+                            if let Err(e) = open_log_file(&log_path) {
+                                self.error = Some(format!("Failed to open log: {e} (path: {})", log_path.display()));
+                            }
+                        }
+                    }
                 },
             );
         }
@@ -4584,11 +4799,13 @@ impl PixLiftApp {
     }
 
     /// Inline progress strip shown in the Actions area while a run is active.
-    fn running_progress(&self, ui: &mut Ui, full_w: f32) {
+    fn running_progress(&mut self, ui: &mut Ui, full_w: f32) {
         let elapsed = self.started.map(|s| s.elapsed()).unwrap_or_default();
         let (frac, status_text, extra_line) = if self.video_job_running {
             let total = self.video_total;
-            let frac = if total > 0 {
+            let frac = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                self.hq_progress.unwrap_or(0.0).clamp(0.0, 1.0)
+            } else if total > 0 {
                 (self.video_frame as f32 / total as f32).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -4614,7 +4831,9 @@ impl PixLiftApp {
             };
             (frac, st, ex)
         } else {
-            let frac = if self.progress_total > 0 {
+            let frac = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                self.hq_progress.unwrap_or(0.0).clamp(0.0, 1.0)
+            } else if self.progress_total > 0 {
                 self.progress_done as f32 / self.progress_total as f32
             } else {
                 0.0
@@ -4635,39 +4854,71 @@ impl PixLiftApp {
             (frac, st, None)
         };
 
-        // Custom #0E1214 track bordered #6BA8B8 with solid #D4B46A fill
-        let (_bar_id, bar_rect) = ui.allocate_space(Vec2::new(full_w, 14.0));
-        ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(2), theme::SURFACE_LOWEST);
-        ui.painter().rect_stroke(
-            bar_rect,
-            CornerRadius::same(2),
-            Stroke::new(1.5, theme::PRIMARY),
-            StrokeKind::Inside,
-        );
-        let inner = bar_rect.shrink(2.0);
-        if frac > 0.0 {
-            ui.painter().rect_filled(
-                Rect::from_min_size(inner.min, Vec2::new(inner.width() * frac.clamp(0.0, 1.0), inner.height())),
-                1.0,
-                theme::TERTIARY,
-            );
-        }
+        // Progress bar: indeterminate while no numeric progress, filled otherwise.
+        let has_numeric = self.hq_progress.is_some()
+            || (!self.settings.engine_mode.eq(&crate::settings::EngineMode::HqRealistic)
+                && ((self.video_job_running && self.video_total > 0 && self.video_frame > 0)
+                    || (!self.video_job_running && self.progress_total > 0)));
+        let indeterminate = !has_numeric;
+        // Short label shown inside the bar.
+        let bar_label = if indeterminate {
+            if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                "Loading model…".to_string()
+            } else {
+                "Starting…".to_string()
+            }
+        } else {
+            let pct = (frac * 100.0).round() as u32;
+            let batch_label = if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+                self.hq_progress_label.clone()
+            } else {
+                None
+            };
+            match batch_label {
+                Some(b) => format!("{b} · {pct}%"),
+                None => format!("{pct}%"),
+            }
+        };
+        let mut pb = egui::ProgressBar::new(if indeterminate { 0.0 } else { frac.clamp(0.0, 1.0) })
+            .animate(indeterminate)
+            .text(bar_label);
+        pb = pb.desired_width(full_w);
+        ui.add_sized(Vec2::new(full_w, 14.0), pb);
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(status_text)
-                    .font(theme::font_mono(11.5))
-                    .color(theme::TEXT_MAIN),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
-                        .font(theme::font_mono(11.0))
-                        .color(theme::TERTIARY),
-                );
+        // Elapsed on its own compact top row.
+        ui.label(
+            RichText::new(format!("Elapsed {}", format_elapsed(elapsed)))
+                .font(theme::font_mono(11.0))
+                .color(theme::TERTIARY),
+        );
+        // Status line below, wrapping within sidebar width (never overlaps timer).
+        ui.label(
+            RichText::new(status_text)
+                .font(theme::font_mono(11.5))
+                .color(theme::TEXT_MAIN),
+        );
+        if self.settings.engine_mode == crate::settings::EngineMode::HqRealistic {
+            let hq_dir = self.settings.hq_dir.clone().unwrap_or_else(crate::hq_engine::default_hq_dir);
+            let log_path = crate::hq_engine::hq_log_path(&hq_dir);
+            ui.horizontal(|ui| {
+                if theme::retro_button_ex(
+                    ui,
+                    true,
+                    "Open Log",
+                    theme::font_mono(10.5),
+                    ButtonStyle::Dark,
+                    Vec2::new(80.0, 20.0),
+                    0.0,
+                )
+                .on_hover_text(log_path.display().to_string())
+                .clicked()
+                {
+                    if let Err(e) = open_log_file(&log_path) {
+                        self.error = Some(format!("Failed to open log: {e} (path: {})", log_path.display()));
+                    }
+                }
             });
-        });
+        }
         if let Some(ex) = extra_line {
             ui.horizontal(|ui| {
                 if let Some(label) = &self.video_encoder_label {
@@ -7644,6 +7895,37 @@ fn show_in_explorer(path: &Path) -> std::io::Result<()> {
     command.spawn().map(|_| ())
 }
 
+fn open_log_file(path: &Path) -> std::io::Result<()> {
+    if !path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("log file not found: {}", path.display()),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        // Prefer notepad.exe directly; fall back to explorer /select on failure.
+        if std::process::Command::new("notepad.exe")
+            .arg(path)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let mut command = std::process::Command::new("explorer.exe");
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(explorer_select_arg(path));
+        command.spawn().map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+}
+
 fn device_choice_label(
     choice: DeviceChoice,
     gpus: &[GpuAdapter],
@@ -7872,6 +8154,7 @@ mod tests {
         );
         assert_eq!(default_video_output_name(None, 2), "video_2x.mp4");
         assert_eq!(default_video_output_name(Some(Path::new("")), 4), "video_4x.mp4");
+        assert_eq!(default_video_output_name(Some(Path::new("C:/clips/test.mp4")), 1), "test_1x.mp4");
     }
 
     #[test]

@@ -85,6 +85,7 @@ are not committed; download them in-app or via CLI.
 | RealESRGAN x4plus | `realesrgan-x4plus.onnx` | 68,811,310 B (68.8 MB) | FP32 | BSD-3-Clause | 4 GB / 6 GB | 2.58 s / 2.60 s |
 | 4x-UltraSharpV2 Lite | `ultrasharpv2-lite-fp32.onnx` | 29,911,078 B (29.9 MB) | FP32 | CC BY-NC-SA 4.0 | 4 GB / 6 GB | 1.88 s / 2.36 s |
 | 4x-UltraSharpV2 DAT2 | `ultrasharpv2-dat2-fp32.onnx` | 51,800,517 B (51.8 MB) | FP32 | CC BY-NC-SA 4.0 | 6 GB / 12 GB | 53.8 s / 19.1 s |
+| 4x-ClearRealityV1 | `4x-ClearRealityV1.onnx` | 1,904,717 B (1.9 MB) | FP32 | CC BY-NC-SA 4.0 | 2 GB / 4 GB | ~10.96 s / 90 frames (2x, 1080p) |
 
 > [!IMPORTANT]
 > **License check:** the Real-ESRGAN family (`realesr-*`, `RealESRGAN_x4plus`) is
@@ -105,6 +106,40 @@ that model.
 | Video `720×1280`, 10 frames, 2x, FP16 Whole Frame | `245.75–251.57 ms/frame`, `3.98–4.07 fps` |
 | Video `720×1280`, 10 frames, 2x, `realesr-animevideov3` Whole Frame | `178.05 ms/frame`, `5.62 fps` |
 | Video `720×1280`, 240 frames, 4x → `2880×5120`, FP16, HEVC NVENC | `~3.2 fps` in GUI (`~75 s` for a 10 s clip) |
+
+### Fast vs. HQ engine guidance (v2.3.0)
+
+- **Fast (ClearReality V1, DirectML)** — recommended for everyday and realistic
+  video. ~10.96 s for 90 frames at 2x (1080p) and ~10.13 s at 4x (1440p) on an
+  RTX 5060 Laptop 8 GB GPU (~3.4–3.7 min per 1 min clip). Auto-switches when a
+  video is loaded; shows an amber warning with `Switch to Fast` if HQ is chosen.
+- **HQ (SeedVR2-3B)** — best for still photos/portraits (~28 s/image). Video is
+  very slow on 8 GB VRAM (~25–30 min per 3 s clip) due to tiled VAE decoding.
+
+### Optional HQ Engine note
+
+PixLift intentionally pins `numz/ComfyUI-SeedVR2_VideoUpscaler` at commit
+`f736211` for standalone CLI execution (v2.5.24 in December 2025 is the final
+release of that custom node now that ComfyUI includes native SeedVR2 support).
+
+### Model credit & license (ClearReality V1)
+
+Credit **Kim2091** for `4x-ClearRealityV1`
+(`https://openmodeldb.info/models/4x-ClearRealityV1`, downloaded on demand —
+never bundled). Displays the `CC-BY-NC-SA-4.0` non-commercial attribution
+(`https://creativecommons.org/licenses/by-nc-sa/4.0/`). OpenModelDB lists
+`CC-BY-NC-SA-4.0` while Kim2091's Hugging Face model card lists `Apache 2.0`.
+Works best on clear faces, hair, and nature shots without heavy grain or strong
+bokeh.
+
+### v2.3.0 highlights
+
+- On-demand `clearreality-v1` preset.
+- Auto-switch videos to Fast with HQ warning + `Switch to Fast`.
+- Fixed HQ `Open Log`.
+- Phase-weighted progress bar + sticky label.
+- Honest frame count and `1×`/`_hq.mp4` naming.
+- Split Compare loads on HQ video completion.
 
 PixLift uses compact single-frame Real-ESRGAN models. They remove noise and
 compression and keep edges clean; they do not invent multi-gigabyte diffusion
@@ -190,6 +225,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-portable.ps1
 - **Real-ESRGAN models:** BSD-3-Clause, credit to Xintao Wang / Real-ESRGAN.
 - **4x-UltraSharpV2 models:** CC BY-NC-SA 4.0, credit to Kim2091. Personal /
   non-commercial use only; never bundled.
+- **4x-ClearRealityV1:** CC BY-NC-SA 4.0, credit to Kim2091. Downloaded on
+  demand; never bundled.
 - **FFmpeg:** LGPL/GPL (per build) — installed separately by the user.
 - **DirectML:** `DirectML.dll` runtime from Microsoft.
 - **ONNX Runtime:** MIT, via the `ort` crate.
