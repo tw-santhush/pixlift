@@ -727,9 +727,11 @@ fn run_models() -> Result<()> {
     for entry in downloader::MODEL_CATALOG {
         let installed = downloader::is_model_installed(entry);
         println!(
-            "{}  {}  {}",
+            "{}  {}  {}  — {} ({})",
             if installed { "Installed" } else { "Missing   " },
             entry.id,
+            entry.display_name,
+            entry.best_for,
             entry.filename
         );
     }
@@ -737,9 +739,11 @@ fn run_models() -> Result<()> {
     for entry in downloader::FACE_MODEL_CATALOG {
         let installed = downloader::is_face_model_installed(entry);
         println!(
-            "{}  {}  faces/{}",
+            "{}  {}  {}  — {} (faces/{})",
             if installed { "Installed" } else { "Missing   " },
             entry.id,
+            entry.display_name,
+            entry.best_for,
             entry.filename
         );
     }

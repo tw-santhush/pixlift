@@ -292,6 +292,15 @@ pub fn video_meta_line(info: &VideoInfo) -> String {
     )
 }
 
+/// Friendly display name for a model path: catalog `display_name` when known,
+/// otherwise the file stem.
+pub fn model_display_name(path: &Path) -> String {
+    if let Some(entry) = crate::downloader::entry_for_path(path) {
+        return entry.display_name.to_string();
+    }
+    model_label(path)
+}
+
 /// Friendly model label from the `.onnx` file stem.
 pub fn model_label(path: &Path) -> String {
     path.file_stem()
@@ -3536,7 +3545,7 @@ impl PixLiftApp {
                 let tip_is_cpu =
                     active_device_is_cpu(self.device, &self.gpus, self.recommended_id);
                 let selected_model_text = match &model {
-                    Some(path) => truncate_label(&model_label(path), 24),
+                    Some(path) => truncate_label(&model_display_name(path), 24),
                     None => "No model selected".to_string(),
                 };
                 ui.horizontal(|ui| {
@@ -3559,7 +3568,7 @@ impl PixLiftApp {
                                 );
                             }
                             for path in &self.models {
-                                let label = model_label(path);
+                                let label = model_display_name(path);
                                 let desc = crate::downloader::model_description_with_gpu(
                                     path, tip_vram, tip_is_cpu,
                                 );
@@ -3598,6 +3607,27 @@ impl PixLiftApp {
                         }
                     }
                 });
+                // Compact hint line for the selected catalog model.
+                let hint_path = model.as_ref().or(self.model.as_ref());
+                if let Some(path) = hint_path {
+                    if let Some(entry) = crate::downloader::entry_for_path(path) {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                entry.id, entry.best_for, entry.license_label
+                            ))
+                            .font(theme::font_mono(10.5))
+                            .color(theme::TEXT_MUTED),
+                        );
+                        if let Some(note) = entry.caution_note {
+                            ui.label(
+                                RichText::new(note)
+                                    .font(theme::font_mono(10.0))
+                                    .color(theme::TERTIARY),
+                            );
+                        }
+                    }
+                }
                 if model != self.model {
                     self.model = model;
                     self.error = None;
@@ -6680,7 +6710,8 @@ impl eframe::App for PixLiftApp {
                                 ui.label(
                                     RichText::new(entry.display_name)
                                         .font(theme::font_mono(12.0))
-                                        .color(theme::TEXT_MAIN),
+                                        .color(theme::TEXT_MAIN)
+                                        .strong(),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
@@ -6730,8 +6761,20 @@ impl eframe::App for PixLiftApp {
                                     .color(Color32::from_rgb(red, green, blue)),
                             );
                             ui.label(
-                                RichText::new(entry.best_for)
-                                    .font(theme::font_body(13.5))
+                                RichText::new(format!("Best for: {}", entry.best_for))
+                                    .font(theme::font_mono(10.5))
+                                    .color(theme::PRIMARY),
+                            );
+                            if let Some(note) = entry.caution_note {
+                                ui.label(
+                                    RichText::new(note)
+                                        .font(theme::font_mono(10.0))
+                                        .color(theme::TERTIARY),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(format!("{} · {}", entry.id, entry.filename))
+                                    .font(theme::font_mono(10.0))
                                     .color(theme::TEXT_MUTED),
                             );
                             ui.label(
@@ -6870,7 +6913,8 @@ impl eframe::App for PixLiftApp {
                                 ui.label(
                                     RichText::new(entry.display_name)
                                         .font(theme::font_mono(12.0))
-                                        .color(theme::TEXT_MAIN),
+                                        .color(theme::TEXT_MAIN)
+                                        .strong(),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
@@ -6904,6 +6948,16 @@ impl eframe::App for PixLiftApp {
                                     .on_hover_text(note);
                                 }
                             });
+                            ui.label(
+                                RichText::new(format!("Best for: {}", entry.best_for))
+                                    .font(theme::font_mono(10.5))
+                                    .color(theme::PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} · {}", entry.id, entry.filename))
+                                    .font(theme::font_mono(10.0))
+                                    .color(theme::TEXT_MUTED),
+                            );
                             ui.label(
                                 RichText::new(entry.purpose)
                                     .font(theme::font_body(13.5))

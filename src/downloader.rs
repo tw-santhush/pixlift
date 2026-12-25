@@ -60,6 +60,8 @@ pub struct ModelEntry {
     pub precision_note: &'static str,
     /// Plain-English beginner text reused by the model manager and tooltips.
     pub best_for: &'static str,
+    /// Optional honest heads-up shown as a subtle amber caution tag.
+    pub caution_note: Option<&'static str>,
 }
 
 /// How well a catalog model fits the selected compute device.
@@ -169,7 +171,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "general-fp16",
         filename: "realesr-general-x4v3-fp16.onnx",
-        display_name: "General v3 FP16 — Recommended",
+        display_name: "Fast General",
         size_bytes: 2_444_980,
         purpose: "Best balance for photos and general video (~2.4 MB).",
         url: "https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx/resolve/main/onnx/model_fp16.onnx",
@@ -181,12 +183,13 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "BSD-3-Clause",
         is_non_commercial: false,
         precision_note: "FP16",
-        best_for: "Best all-rounder for real videos, photos and social clips. Fast on 4 GB+ GPUs.",
+        best_for: "Photos, everyday video, natural textures",
+        caution_note: Some("Turn on ENHANCE FACES for portraits"),
     },
     ModelEntry {
         id: "general-dn50",
         filename: "realesr-general-x4v3-dn50.onnx",
-        display_name: "General v3 dn50 — Natural / Less Smooth",
+        display_name: "Fast Clean & Denoise",
         size_bytes: 4_860_000,
         purpose: "Softer 50% denoise for realistic footage (~4.9 MB).",
         url: "https://huggingface.co/Danielmm78/realesrgan-general-x4v3/resolve/main/realesr-general-x4v3-dn50.onnx",
@@ -198,12 +201,13 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "BSD-3-Clause",
         is_non_commercial: false,
         precision_note: "FP32",
-        best_for: "Less smooth, more natural texture for live-action footage and faces (50% denoise).",
+        best_for: "Live-action footage, faces, denoise",
+        caution_note: Some("Turn on ENHANCE FACES for portraits"),
     },
     ModelEntry {
         id: "anime-v3",
         filename: "realesr-animevideov3.onnx",
-        display_name: "Anime v3 FP16 — Fast / 2D & Cartoons",
+        display_name: "Anime & 2D",
         size_bytes: 1_253_495,
         purpose: "Fastest preview and animation (~1.2 MB).",
         url: "https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model_fp16.onnx",
@@ -215,12 +219,13 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "BSD-3-Clause",
         is_non_commercial: false,
         precision_note: "FP16",
-        best_for: "Fastest model — built for anime, 2D cartoons, illustrations and quick previews.",
+        best_for: "Anime, 2D cartoons, illustrations",
+        caution_note: Some("Not for photos or live video"),
     },
     ModelEntry {
         id: "x4plus",
         filename: "realesrgan-x4plus.onnx",
-        display_name: "RealESRGAN x4plus — Quality",
+        display_name: "Natural Photo & Video",
         size_bytes: 68_811_310,
         purpose: "The classic Real-ESRGAN model. More detail than the compact models (~68.8 MB).",
         url: "https://huggingface.co/liangmu261004/real-esrgan-onnx/resolve/main/RealESRGAN_x4plus.onnx",
@@ -232,12 +237,13 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "BSD-3-Clause",
         is_non_commercial: false,
         precision_note: "FP32",
-        best_for: "Sharper detail on old photos, scans and soft video frames. Tested clean on DirectML.",
+        best_for: "Old photos, scans, soft video",
+        caution_note: Some("Turn on ENHANCE FACES for portraits"),
     },
     ModelEntry {
         id: "ultrasharp-lite",
         filename: "ultrasharpv2-lite-fp32.onnx",
-        display_name: "4x-UltraSharpV2 Lite — Quality",
+        display_name: "Fast 3D & Games",
         size_bytes: 29_911_078,
         purpose: "Shows texture the compact models smooth away (~29.9 MB).",
         url: "https://huggingface.co/Kim2091/UltraSharpV2/resolve/main/4x-UltraSharpV2_Lite_fp32_op17.onnx",
@@ -249,12 +255,13 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "CC BY-NC-SA 4.0",
         is_non_commercial: true,
         precision_note: "FP32",
-        best_for: "Best all-round detail for photos, textures and anime. For personal use only.",
+        best_for: "Photos, textures, anime (personal)",
+        caution_note: Some("Harsh on soft faces; best for 3D/games"),
     },
     ModelEntry {
         id: "ultrasharp-dat2",
         filename: "ultrasharpv2-dat2-fp32.onnx",
-        display_name: "4x-UltraSharpV2 DAT2 — Heavy",
+        display_name: "Sharp 3D & Games",
         size_bytes: 51_800_517,
         purpose: "Heaviest detail model. Stills and short clips only (~51.8 MB).",
         url: "https://huggingface.co/Kim2091/UltraSharpV2/resolve/main/4x-UltraSharpV2_fp32_op17.onnx",
@@ -266,7 +273,8 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "CC BY-NC-SA 4.0",
         is_non_commercial: true,
         precision_note: "FP32",
-        best_for: "Maximum restoration on stills: compression cleanup, dehalo and denoise. Very slow on video.",
+        best_for: "Stills, cleanup, dehalo, denoise",
+        caution_note: Some("Harsh on soft faces; best for 3D/games"),
     },
 ];
 
@@ -282,6 +290,8 @@ pub struct FaceModelEntry {
     pub sha256: &'static str,
     /// Upstream license label, e.g. `"MIT"` or `"Apache-2.0"`.
     pub license_label: &'static str,
+    /// Short plain-English "best for" phrase for the card.
+    pub best_for: &'static str,
     /// Amber note shown on the card (for example the FFHQ dataset caveat).
     pub dataset_note: Option<&'static str>,
 }
@@ -294,23 +304,25 @@ pub static FACE_MODEL_CATALOG: &[FaceModelEntry] = &[
     FaceModelEntry {
         id: "face-yunet",
         filename: "face_detection_yunet_2026may.onnx",
-        display_name: "YuNet Face Detector — 2026may (Dynamic)",
+        display_name: "Face Finder (YuNet)",
         size_bytes: 229_738,
         purpose: "Finds faces and 5 landmarks on the source frame (~0.23 MB).",
         url: "https://huggingface.co/pollen-robotics/face_detection_yunet_2026may/resolve/main/face_detection_yunet_2026may.onnx",
         sha256: "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0",
         license_label: "MIT",
+        best_for: "Face detection, landmarks",
         dataset_note: None,
     },
     FaceModelEntry {
         id: "face-gfpgan",
         filename: "gfpgan-v1.4.onnx",
-        display_name: "GFPGAN v1.4 — Face Restorer (FP16 weights / FP32 I/O)",
+        display_name: "Face Enhancer (GFPGAN)",
         size_bytes: 170_362_246,
         purpose: "Restores eyes, skin and detail on aligned 512×512 face crops (~170 MB).",
         url: "https://huggingface.co/momoapps/optimix-models/resolve/main/gfpgan-v1.4.onnx",
         sha256: "6b12e9428c2a0983b2726604f09c4eec9e2e250370c79946a31b139f9befc1ea",
         license_label: "Apache-2.0",
+        best_for: "Face restoration, eyes, skin",
         dataset_note: Some(
             "Trained on FFHQ (CC BY-NC-SA 4.0 dataset compilation). Whether those terms carry over to the weights is unsettled — review before commercial use.",
         ),
@@ -874,6 +886,24 @@ mod tests {
     }
 
     #[test]
+    fn model_nicknames_unique_and_short() {
+        let mut names = std::collections::HashSet::new();
+        for entry in MODEL_CATALOG {
+            assert!(!entry.display_name.is_empty());
+            assert!(entry.display_name.len() <= 28);
+            assert!(names.insert(entry.display_name));
+            assert!(!entry.best_for.is_empty());
+        }
+        let mut face_names = std::collections::HashSet::new();
+        for entry in FACE_MODEL_CATALOG {
+            assert!(!entry.display_name.is_empty());
+            assert!(entry.display_name.len() <= 28);
+            assert!(face_names.insert(entry.display_name));
+            assert!(!entry.best_for.is_empty());
+        }
+    }
+
+    #[test]
     fn face_pack_missing_dir_is_not_installed() {
         let dir = std::env::temp_dir().join("pixlift_face_pack_nonexistent_test_dir");
         let _ = std::fs::remove_dir_all(&dir);
@@ -897,6 +927,7 @@ mod tests {
             is_non_commercial: false,
             precision_note: "FP16",
             best_for: "",
+            caution_note: None,
         }
     }
 

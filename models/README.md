@@ -12,6 +12,24 @@ All models used by PixLift follow the same contract:
 - Output: float32 `[1, 3, 4*H, 4*W]`, RGB, range clamped to `0.0..=1.0` before converting to `u8`.
 - Uppercase RGB channel order. Alpha is not handled by the model (see `src/upscaler.rs`).
 
+## Model lineup (nicknames)
+
+| ID | Nickname | File | License |
+| --- | --- | --- | --- |
+| `general-fp16` | Fast General | `realesr-general-x4v3-fp16.onnx` | BSD-3-Clause |
+| `general-dn50` | Fast Clean & Denoise | `realesr-general-x4v3-dn50.onnx` | BSD-3-Clause |
+| `anime-v3` | Anime & 2D | `realesr-animevideov3.onnx` | BSD-3-Clause |
+| `x4plus` | Natural Photo & Video | `realesrgan-x4plus.onnx` | BSD-3-Clause |
+| `ultrasharp-lite` | Fast 3D & Games | `ultrasharpv2-lite-fp32.onnx` | CC BY-NC-SA 4.0 |
+| `ultrasharp-dat2` | Sharp 3D & Games | `ultrasharpv2-dat2-fp32.onnx` | CC BY-NC-SA 4.0 |
+
+Face pack (optional, `models/faces/`):
+
+| ID | Nickname | File | License |
+| --- | --- | --- | --- |
+| `face-yunet` | Face Finder (YuNet) | `face_detection_yunet_2026may.onnx` | MIT |
+| `face-gfpgan` | Face Enhancer (GFPGAN) | `gfpgan-v1.4.onnx` | Apache-2.0 |
+
 ## Verified sources
 
 ### Quality — `RealESRGAN_x4plus` (BSD-3-Clause)
