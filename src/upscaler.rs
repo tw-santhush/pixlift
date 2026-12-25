@@ -178,11 +178,7 @@ pub struct Engine {
     /// Set when a Whole Frame inference failed, so later frames go straight
     /// to the tiled fallback instead of retrying a failing allocation.
     whole_frame_failed: bool,
-    /// Optional face restoration (YuNet + GFPGAN v1.4). `None` means the
-    /// general SR path is completely untouched.
-    face: Option<crate::faces::FaceEnhancer>,
-    /// Blend strength for the face pass (`0.0..=1.0`, default `0.60`).
-    face_strength: f32,
+
 }
 
 impl Engine {
@@ -204,32 +200,6 @@ impl Engine {
         &self.device_label
     }
 
-    /// Attach (or detach) the optional face restoration pass. The general SR
-    /// path is unchanged when this is `None`.
-    pub fn set_face_enhancer(&mut self, enhancer: Option<crate::faces::FaceEnhancer>) {
-        self.face = enhancer;
-    }
-
-    /// Remove and return the attached face enhancer (used by workers to cache
-    /// the loaded face pack across requests).
-    pub fn take_face_enhancer(&mut self) -> Option<crate::faces::FaceEnhancer> {
-        self.face.take()
-    }
-
-    /// True when a face restoration pass is attached to this engine.
-    pub fn has_face_enhancer(&self) -> bool {
-        self.face.is_some()
-    }
-
-    /// Set the face blend strength (`0.0..=1.0`).
-    pub fn set_face_strength(&mut self, strength: f32) {
-        self.face_strength = if strength.is_finite() {
-            strength.clamp(0.0, 1.0)
-        } else {
-            crate::faces::DEFAULT_FACE_STRENGTH
-        };
-    }
-
     fn from_session(session: Session, device_label: String) -> Result<Self> {
         let input_name = session
             .inputs()
@@ -249,8 +219,6 @@ impl Engine {
             nchw: Vec::new(),
             tile_rgb: Vec::new(),
             whole_frame_failed: false,
-            face: None,
-            face_strength: crate::faces::DEFAULT_FACE_STRENGTH,
         })
     }
 
@@ -393,25 +361,6 @@ impl Engine {
             out,
             &mut local,
         )?;
-        if completed && !cancel.load(Ordering::Relaxed) {
-            if self.face.is_some() {
-                let strength = self.face_strength;
-                let out_w = width * MODEL_SCALE;
-                let out_h = height * MODEL_SCALE;
-                if let Some(face) = self.face.as_mut() {
-                    face.enhance_frame(
-                        &rgb[..frame_bytes],
-                        width,
-                        height,
-                        out.as_mut_slice(),
-                        out_w,
-                        out_h,
-                        strength,
-                    )
-                    .with_context(|| "Face restoration failed")?;
-                }
-            }
-        }
         if let Some(timings) = timings {
             timings.add(&local);
         }
@@ -483,25 +432,6 @@ impl Engine {
         } else {
             rgb4
         };
-
-        // Optional face restoration runs after the SR upscale, before realism
-        // blend and grain. Detection uses the pre-SR frame; landmarks scale to
-        // the output dimensions. No face enhancer = SR path stays untouched.
-        if self.face.is_some() {
-            let strength = self.face_strength;
-            if let Some(face) = self.face.as_mut() {
-                face.enhance_frame(
-                    &prepared.rgb,
-                    width,
-                    height,
-                    &mut final_rgb,
-                    out_w,
-                    out_h,
-                    strength,
-                )
-                .with_context(|| "Face restoration failed")?;
-            }
-        }
 
         // Realism: blend the AI result back toward the original image and add
         // subtle film grain. The original is resized to output size only when

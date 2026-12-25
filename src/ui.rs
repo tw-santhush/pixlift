@@ -451,8 +451,6 @@ struct UpscaleRequest {
     overlap: usize,
     blend_strength: f32,
     grain: u32,
-    enhance_faces: bool,
-    face_strength: f32,
     cancel: Arc<AtomicBool>,
     ctx: Context,
 }
@@ -470,8 +468,6 @@ struct VideoRequest {
     crf: u32,
     blend_strength: f32,
     grain: u32,
-    enhance_faces: bool,
-    face_strength: f32,
     cancel: Arc<AtomicBool>,
     ctx: Context,
     clip_range: Option<(f64, f64)>,
@@ -532,8 +528,6 @@ enum BatchWorkerCmd {
         grain: u32,
         encoder: VideoEncoder,
         crf: u32,
-        enhance_faces: bool,
-        face_strength: f32,
         output_dir: Option<PathBuf>,
         items: Vec<QueueItem>,
     },
@@ -582,40 +576,6 @@ fn ensure_engine<'a>(
         .ok_or_else(|| "No engine is loaded.".to_string())
 }
 
-/// Attach or detach the optional face restoration pass on `engine`. The
-/// loaded face pack is cached between requests for the same device, and a
-/// missing pack is reported as a clear error.
-fn configure_face_enhancer(
-    engine: &mut Engine,
-    cache: &mut Option<(DeviceChoice, crate::faces::FaceEnhancer)>,
-    device: DeviceChoice,
-    enable: bool,
-    strength: f32,
-) -> std::result::Result<(), String> {
-    engine.set_face_strength(strength);
-    if !enable {
-        if let Some(enhancer) = engine.take_face_enhancer() {
-            *cache = Some((device, enhancer));
-        }
-        return Ok(());
-    }
-    if crate::downloader::installed_face_pack_paths().is_none() {
-        // The pack was deleted after it was cached: drop it and fail clearly.
-        engine.set_face_enhancer(None);
-        *cache = None;
-        return Err("ENHANCE FACES is on, but the face pack is not installed. Open ROM // MODEL MANAGER → FACE RESTORATION (OPTIONAL ADD-ONS) and download YuNet + GFPGAN v1.4, or turn ENHANCE FACES off.".to_string());
-    }
-    if !engine.has_face_enhancer() {
-        let enhancer = match cache.take() {
-            Some((cached_device, enhancer)) if cached_device == device => enhancer,
-            _ => crate::faces::FaceEnhancer::load(device.device())
-                .map_err(|error| format!("Face pack load failed: {error:#}"))?,
-        };
-        engine.set_face_enhancer(Some(enhancer));
-    }
-    Ok(())
-}
-
 /// Start the worker thread. It owns the cached [`Engine`].
 fn spawn_worker(
     cmd_rx: Receiver<WorkerCmd>,
@@ -625,7 +585,6 @@ fn spawn_worker(
     builder.spawn(move || {
         let mut cached: Option<(PathBuf, DeviceChoice, Engine)> = None;
         // Loaded face pack, cached across requests for the same device.
-        let mut face_cache: Option<(DeviceChoice, crate::faces::FaceEnhancer)> = None;
         // Results of the NVENC self-tests, run at most once per worker.
         let mut nvenc_ok: Option<bool> = None;
         let mut hevc_nvenc_ok: Option<bool> = None;
@@ -657,18 +616,6 @@ fn spawn_worker(
                             continue;
                         }
                     };
-
-                    if let Err(message) = configure_face_enhancer(
-                        engine,
-                        &mut face_cache,
-                        request.device,
-                        request.enhance_faces,
-                        request.face_strength,
-                    ) {
-                        let _ = msg_tx.send(WorkerMsg::Finished(Err(message)));
-                        ctx.request_repaint();
-                        continue;
-                    }
 
                     let _ = msg_tx.send(WorkerMsg::DeviceLabel(engine.device_label().to_string()));
                     ctx.request_repaint();
@@ -762,13 +709,6 @@ fn spawn_worker(
                             request.device,
                             &msg_tx,
                             &ctx,
-                        )?;
-                        configure_face_enhancer(
-                            engine,
-                            &mut face_cache,
-                            request.device,
-                            request.enhance_faces,
-                            request.face_strength,
                         )?;
                         device_label = engine.device_label().to_string();
                         let _ = msg_tx.send(WorkerMsg::DeviceLabel(device_label.clone()));
@@ -882,7 +822,6 @@ fn spawn_batch_worker(
     let builder = std::thread::Builder::new().name("pixlift-batch".to_string());
     builder.spawn(move || {
         let mut cached: Option<(PathBuf, DeviceChoice, Engine)> = None;
-        let mut face_cache: Option<(DeviceChoice, crate::faces::FaceEnhancer)> = None;
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 BatchWorkerCmd::Shutdown => break,
@@ -896,8 +835,6 @@ fn spawn_batch_worker(
                     grain,
                     encoder,
                     crf,
-                    enhance_faces,
-                    face_strength,
                     output_dir,
                     items,
                 } => {
@@ -920,14 +857,6 @@ fn spawn_batch_worker(
                             }
                             let cached_ref = cached.as_mut().unwrap();
                             let engine = &mut cached_ref.2;
-                            configure_face_enhancer(
-                                engine,
-                                &mut face_cache,
-                                device,
-                                enhance_faces,
-                                face_strength,
-                            )?;
-
                             let progress_tx = msg_tx.clone();
                             let progress_id = id;
                             let mut on_progress = |done: usize, total: usize| {
@@ -1246,8 +1175,6 @@ pub struct PixLiftApp {
     overlap: usize,
     blend_strength: f32,
     grain: u32,
-    enhance_faces: bool,
-    face_strength: f32,
     preview_time: f64,
     last_upscale_strength: f32,
     last_upscale_grain: u32,
@@ -1514,8 +1441,6 @@ impl PixLiftApp {
             overlap: DEFAULT_OVERLAP,
             blend_strength: loaded_settings.blend_strength,
             grain: loaded_settings.grain,
-            enhance_faces: loaded_settings.enhance_faces,
-            face_strength: loaded_settings.face_strength,
             preview_time: 0.0,
             last_upscale_strength: 1.0,
             last_upscale_grain: 0,
@@ -1877,10 +1802,6 @@ impl PixLiftApp {
                 return;
             }
         };
-        if self.enhance_faces && crate::downloader::installed_face_pack_paths().is_none() {
-            self.error = Some("ENHANCE FACES is on, but the face pack is not installed. Open ROM // MODEL MANAGER → FACE RESTORATION (OPTIONAL ADD-ONS) and download YuNet + GFPGAN v1.4, or turn ENHANCE FACES off.".to_string());
-            return;
-        }
         self.error = None;
         self.saved = None;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -1912,8 +1833,6 @@ impl PixLiftApp {
             crf: self.crf,
             blend_strength: self.blend_strength,
             grain: self.grain,
-            enhance_faces: self.enhance_faces,
-            face_strength: self.face_strength,
             cancel: self.cancel.clone(),
             ctx: ctx.clone(),
             clip_range: Some((start, dur)),
@@ -2179,8 +2098,6 @@ impl PixLiftApp {
             crf: self.crf,
             blend_strength: self.blend_strength,
             grain: self.grain,
-            enhance_faces: self.enhance_faces,
-            face_strength: self.face_strength,
             live_wallpaper: self.settings.live_wallpaper,
             batch_output_dir: self.batch_output_dir.clone(),
             skip_boot_screen: self.settings.skip_boot_screen,
@@ -2515,10 +2432,6 @@ impl PixLiftApp {
         if pending.is_empty() {
             return;
         }
-        if self.enhance_faces && crate::downloader::installed_face_pack_paths().is_none() {
-            self.error = Some("ENHANCE FACES is on, but the face pack is not installed. Open ROM // MODEL MANAGER → FACE RESTORATION (OPTIONAL ADD-ONS) and download YuNet + GFPGAN v1.4, or turn ENHANCE FACES off.".to_string());
-            return;
-        }
         // Compute output paths now to avoid collisions.
         let mut existing: HashSet<PathBuf> = self
             .batch_queue
@@ -2562,8 +2475,6 @@ impl PixLiftApp {
                 grain: self.grain,
                 encoder: self.video_encoder,
                 crf: self.crf,
-                enhance_faces: self.enhance_faces,
-                face_strength: self.face_strength,
                 output_dir: self.batch_output_dir.clone(),
                 items: items_to_run,
             });
@@ -2904,99 +2815,6 @@ impl PixLiftApp {
         });
     }
 
-    fn start_face_download(&mut self, ctx: &Context, id: &str) {
-        let Some(entry) = crate::downloader::FACE_MODEL_CATALOG
-            .iter()
-            .find(|e| e.id == id)
-        else {
-            return;
-        };
-        let id = entry.id.to_string();
-        let url = entry.url.to_string();
-        let sha = entry.sha256.to_string();
-        let filename = entry.filename.to_string();
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut st = self.model_mgr.lock().unwrap();
-            st.active_id = Some(id.clone());
-            st.cancel = Some(cancel.clone());
-            st.progress_downloaded = 0;
-            st.progress_total = None;
-            st.face_result = None;
-            st.errors.remove(&id);
-        }
-
-        let mgr = self.model_mgr.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let dir = crate::downloader::face_models_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let dest = dir.join(&filename);
-            let part = dir.join(format!("{}.part", filename));
-            let _ = std::fs::remove_file(&part);
-            let cancel_clone = cancel.clone();
-            let mgr_progress = mgr.clone();
-            let result = crate::downloader::download_file(&url, &part, &cancel_clone, |d, t| {
-                let mut st = mgr_progress.lock().unwrap();
-                st.progress_downloaded = d;
-                st.progress_total = t;
-                ctx.request_repaint();
-            });
-            match result {
-                Err(crate::downloader::DownloadError::Cancelled) => {
-                    let _ = std::fs::remove_file(&part);
-                    let mut st = mgr.lock().unwrap();
-                    st.face_result = Some(Err("Cancelled".to_string()));
-                    st.active_id = None;
-                    st.cancel = None;
-                }
-                Err(crate::downloader::DownloadError::Other(e)) => {
-                    let _ = std::fs::remove_file(&part);
-                    let mut st = mgr.lock().unwrap();
-                    st.errors.insert(id.clone(), e);
-                    st.face_result = Some(Err("failed".to_string()));
-                    st.active_id = None;
-                    st.cancel = None;
-                }
-                Ok(r) => {
-                    if !crate::downloader::sha256_matches(&r.sha256, &sha) {
-                        let _ = std::fs::remove_file(&part);
-                        let mut st = mgr.lock().unwrap();
-                        st.errors.insert(
-                            id.clone(),
-                            format!("SHA-256 mismatch: expected {}, got {}", sha, r.sha256),
-                        );
-                        st.face_result = Some(Err("hash mismatch".to_string()));
-                        st.active_id = None;
-                        st.cancel = None;
-                    } else if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = std::fs::remove_file(&part);
-                        let mut st = mgr.lock().unwrap();
-                        st.face_result = Some(Err("Cancelled".to_string()));
-                        st.active_id = None;
-                        st.cancel = None;
-                    } else if std::fs::rename(&part, &dest).is_err() {
-                        let _ = std::fs::remove_file(&part);
-                        let mut st = mgr.lock().unwrap();
-                        st.errors
-                            .insert(id.clone(), "Failed to finalize download".to_string());
-                        st.face_result = Some(Err("rename failed".to_string()));
-                        st.active_id = None;
-                        st.cancel = None;
-                    } else {
-                        let mut st = mgr.lock().unwrap();
-                        st.errors.remove(&id);
-                        st.face_result = Some(Ok(dest));
-                        st.active_id = None;
-                        st.cancel = None;
-                    }
-                }
-            }
-            ctx.request_repaint();
-        });
-    }
-
     fn start_ffmpeg_install(&mut self, ctx: &Context) {
         {
             let mut st = self.ffmpeg_install.lock().unwrap();
@@ -3056,10 +2874,6 @@ impl PixLiftApp {
             return;
         };
 
-        if self.enhance_faces && crate::downloader::installed_face_pack_paths().is_none() {
-            self.error = Some("ENHANCE FACES is on, but the face pack is not installed. Open ROM // MODEL MANAGER → FACE RESTORATION (OPTIONAL ADD-ONS) and download YuNet + GFPGAN v1.4, or turn ENHANCE FACES off.".to_string());
-            return;
-        }
 
         self.error = None;
         self.saved = None;
@@ -3082,8 +2896,6 @@ impl PixLiftApp {
             overlap: self.overlap,
             blend_strength: self.blend_strength,
             grain: self.grain,
-            enhance_faces: self.enhance_faces,
-            face_strength: self.face_strength,
             cancel: self.cancel.clone(),
             ctx: ctx.clone(),
         };
@@ -3159,10 +2971,6 @@ impl PixLiftApp {
             self.error = Some("The background worker is not available.".to_string());
             return;
         };
-        if self.enhance_faces && crate::downloader::installed_face_pack_paths().is_none() {
-            self.error = Some("ENHANCE FACES is on, but the face pack is not installed. Open ROM // MODEL MANAGER → FACE RESTORATION (OPTIONAL ADD-ONS) and download YuNet + GFPGAN v1.4, or turn ENHANCE FACES off.".to_string());
-            return;
-        }
 
         self.error = None;
         self.saved = None;
@@ -3194,8 +3002,6 @@ impl PixLiftApp {
             crf: self.crf,
             blend_strength: self.blend_strength,
             grain: self.grain,
-            enhance_faces: self.enhance_faces,
-            face_strength: self.face_strength,
             cancel: self.cancel.clone(),
             ctx: ctx.clone(),
             clip_range: None,
@@ -3968,102 +3774,6 @@ impl PixLiftApp {
                         RichText::new("Re-run to apply realism changes")
                             .font(theme::font_mono(10.5))
                             .color(theme::TERTIARY),
-                    );
-                }
-
-                ui.add_space(4.0);
-
-                // ---- OPTIONAL FACE RESTORATION (YuNet + GFPGAN v1.4)
-                let face_pack_ready =
-                    crate::downloader::installed_face_pack_paths().is_some();
-                if !face_pack_ready {
-                    self.enhance_faces = false;
-                }
-                ui.label(
-                    RichText::new("ENHANCE FACES (OPTIONAL)")
-                        .font(theme::font_mono(11.0))
-                        .color(theme::TEXT_MUTED),
-                );
-                let face_tip = "Runs YuNet face detection + GFPGAN v1.4 restoration after the upscale. Off = the SR model is completely untouched.";
-                if face_pack_ready {
-                    styled_tooltip(
-                        ui.checkbox(
-                            &mut self.enhance_faces,
-                            RichText::new("ENHANCE FACES")
-                                .font(theme::font_mono(12.0))
-                                .color(theme::TEXT_MAIN),
-                        ),
-                        face_tip,
-                    );
-                    let pct_val = (self.face_strength * 100.0).round() as i32;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Face Strength")
-                                .font(theme::font_mono(12.0))
-                                .color(if self.enhance_faces {
-                                    theme::TEXT_MAIN
-                                } else {
-                                    theme::TEXT_MUTED
-                                }),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            amber_value_box(ui, &format!("{pct_val}%"));
-                        });
-                    });
-                    ui.add_enabled_ui(self.enhance_faces, |ui| {
-                        let mut pct = pct_val as f32;
-                        if theme::retro_slider(
-                            ui,
-                            "face_strength_slider",
-                            &mut pct,
-                            0.0,
-                            100.0,
-                            1.0,
-                        )
-                        .changed()
-                        {
-                            self.face_strength = (pct / 100.0).clamp(0.0, 1.0);
-                        }
-                    });
-                    ui.label(
-                        RichText::new("Best for portraits & human faces; keep Strength around 50–65% on video to avoid shimmer.")
-                            .font(theme::font_mono(10.5))
-                            .color(theme::TEXT_MUTED),
-                    );
-                } else {
-                    let mut off = false;
-                    ui.add_enabled(
-                        false,
-                        egui::Checkbox::new(
-                            &mut off,
-                            RichText::new("ENHANCE FACES")
-                                .font(theme::font_mono(12.0))
-                                .color(theme::TEXT_MUTED),
-                        ),
-                    )
-                    .on_hover_text(face_tip);
-                    if theme::retro_button_ex(
-                        ui,
-                        true,
-                        "Download Face Pack in Model Manager",
-                        theme::font_mono(11.0),
-                        ButtonStyle::Amber,
-                        Vec2::new(cw, 26.0),
-                        0.0,
-                    )
-                    .on_hover_text(
-                        "Opens ROM // MODEL MANAGER → FACE RESTORATION (OPTIONAL ADD-ONS)",
-                    )
-                    .clicked()
-                    {
-                        self.show_model_manager = true;
-                    }
-                    ui.label(
-                        RichText::new(
-                            "Optional add-on: YuNet (~0.2 MB) + GFPGAN v1.4 (~170 MB).",
-                        )
-                        .font(theme::font_mono(10.5))
-                        .color(theme::TEXT_MUTED),
                     );
                 }
 
@@ -6867,208 +6577,6 @@ impl eframe::App for PixLiftApp {
                                 let mut st = self.model_mgr.lock().unwrap();
                                 st.errors.remove(entry.id);
                             }
-                            let err = {
-                                let st = self.model_mgr.lock().unwrap();
-                                st.errors.get(entry.id).cloned()
-                            };
-                            if let Some(e) = err {
-                                ui.label(
-                                    RichText::new(e)
-                                        .font(theme::font_mono(10.5))
-                                        .color(theme::ERROR),
-                                );
-                            }
-                        },
-                    );
-                    ui.add_space(6.0);
-                }
-
-                // ---- FACE RESTORATION (OPTIONAL ADD-ONS)
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("FACE RESTORATION (OPTIONAL ADD-ONS)")
-                        .font(theme::font_mono(11.0))
-                        .color(theme::PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Best for portraits & human faces; keep Strength around 50–65% on video to avoid shimmer.")
-                        .font(theme::font_body(13.0))
-                        .color(theme::TEXT_MUTED),
-                );
-                ui.add_space(4.0);
-                for entry in crate::downloader::FACE_MODEL_CATALOG {
-                    theme::show_hard_card(
-                        ui,
-                        theme::SURFACE_CARD,
-                        theme::OUTLINE_VARIANT,
-                        1.5,
-                        2.0,
-                        2.0,
-                        Margin::same(10),
-                        |ui| {
-                            let cw = ui.available_width();
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(entry.display_name)
-                                        .font(theme::font_mono(12.0))
-                                        .color(theme::TEXT_MAIN)
-                                        .strong(),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "~{:.2} MB",
-                                            entry.size_bytes as f64 / 1_000_000.0
-                                        ))
-                                        .font(theme::font_mono(11.0))
-                                        .color(theme::TERTIARY),
-                                    );
-                                });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    RichText::new(entry.license_label)
-                                        .font(theme::font_mono(10.5))
-                                        .color(theme::TEXT_MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{} B", entry.size_bytes))
-                                        .font(theme::font_mono(10.5))
-                                        .color(theme::TEXT_MUTED),
-                                );
-                                if let Some(note) = entry.dataset_note {
-                                    ui.label(
-                                        RichText::new("[FFHQ DATASET NOTE]")
-                                            .font(theme::font_mono(10.5))
-                                            .color(Color32::from_rgb(0xD4, 0xB4, 0x6A)),
-                                    )
-                                    .on_hover_text(note);
-                                }
-                            });
-                            ui.label(
-                                RichText::new(format!("Best for: {}", entry.best_for))
-                                    .font(theme::font_mono(10.5))
-                                    .color(theme::PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new(format!("{} · {}", entry.id, entry.filename))
-                                    .font(theme::font_mono(10.0))
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            ui.label(
-                                RichText::new(entry.purpose)
-                                    .font(theme::font_body(13.5))
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "SHA-256: {}…",
-                                    &entry.sha256[..12]
-                                ))
-                                .font(theme::font_mono(10.5))
-                                .color(theme::TERTIARY),
-                            );
-                            let installed_path =
-                                crate::downloader::face_model_installed_path(entry);
-                            let installed = installed_path.is_some();
-                            let active = {
-                                let st = self.model_mgr.lock().unwrap();
-                                st.active_id.as_deref() == Some(entry.id)
-                            };
-                            ui.horizontal(|ui| {
-                                if installed {
-                                    ui.label(
-                                        RichText::new("[INSTALLED]")
-                                            .font(theme::font_mono(11.0))
-                                            .color(theme::SUCCESS),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if theme::retro_button_ex(
-                                            ui,
-                                            true,
-                                            "Delete",
-                                            theme::font_mono(11.0),
-                                            ButtonStyle::RoseOutline,
-                                            Vec2::new(68.0, 24.0),
-                                            0.0,
-                                        )
-                                        .on_hover_text("Remove this face model from disk")
-                                        .clicked()
-                                        {
-                                            if let Some(path) = &installed_path {
-                                                let _ = std::fs::remove_file(path);
-                                            }
-                                            {
-                                                let mut st = self.model_mgr.lock().unwrap();
-                                                st.errors.remove(entry.id);
-                                            }
-                                            if crate::downloader::installed_face_pack_paths()
-                                                .is_none()
-                                            {
-                                                self.enhance_faces = false;
-                                            }
-                                        }
-                                    });
-                                } else if active {
-                                    let (d, t) = {
-                                        let st = self.model_mgr.lock().unwrap();
-                                        (st.progress_downloaded, st.progress_total)
-                                    };
-                                    let frac = match t {
-                                        Some(t) if t > 0 => d as f32 / t as f32,
-                                        _ => 0.0,
-                                    };
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .desired_width((cw - 92.0).max(80.0))
-                                            .fill(theme::TERTIARY)
-                                            .show_percentage(),
-                                    );
-                                    let cancel = {
-                                        let st = self.model_mgr.lock().unwrap();
-                                        st.cancel.clone()
-                                    };
-                                    if let Some(c) = cancel {
-                                        if theme::retro_button_ex(
-                                            ui,
-                                            true,
-                                            "Cancel",
-                                            theme::font_mono(11.0),
-                                            ButtonStyle::RoseOutline,
-                                            Vec2::new(68.0, 24.0),
-                                            0.0,
-                                        )
-                                        .clicked()
-                                        {
-                                            c.store(true, Ordering::Relaxed);
-                                        }
-                                    }
-                                } else {
-                                    ui.label(
-                                        RichText::new("[MISSING]")
-                                            .font(theme::font_mono(11.0))
-                                            .color(theme::TERTIARY),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if theme::retro_button_ex(
-                                            ui,
-                                            true,
-                                            "Download",
-                                            theme::font_mono(11.0),
-                                            ButtonStyle::TealOutline,
-                                            Vec2::new(88.0, 24.0),
-                                            0.0,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.start_face_download(&ctx, entry.id);
-                                        }
-                                    });
-                                }
-                            });
                             let err = {
                                 let st = self.model_mgr.lock().unwrap();
                                 st.errors.get(entry.id).cloned()

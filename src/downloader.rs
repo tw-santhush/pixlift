@@ -184,7 +184,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP16",
         best_for: "Photos, everyday video, natural textures",
-        caution_note: Some("Turn on ENHANCE FACES for portraits"),
+        caution_note: Some("Best with HQ Engine (coming soon) for portraits"),
     },
     ModelEntry {
         id: "general-dn50",
@@ -201,8 +201,8 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "BSD-3-Clause",
         is_non_commercial: false,
         precision_note: "FP32",
-        best_for: "Live-action footage, faces, denoise",
-        caution_note: Some("Turn on ENHANCE FACES for portraits"),
+        best_for: "Live-action footage, compression, denoise",
+        caution_note: Some("Best with HQ Engine (coming soon) for portraits"),
     },
     ModelEntry {
         id: "anime-v3",
@@ -238,7 +238,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         is_non_commercial: false,
         precision_note: "FP32",
         best_for: "Old photos, scans, soft video",
-        caution_note: Some("Turn on ENHANCE FACES for portraits"),
+        caution_note: Some("Best with HQ Engine (coming soon) for portraits"),
     },
     ModelEntry {
         id: "ultrasharp-lite",
@@ -255,7 +255,7 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "CC BY-NC-SA 4.0",
         is_non_commercial: true,
         precision_note: "FP32",
-        best_for: "Photos, textures, anime (personal)",
+        best_for: "Photos, textures, anime, 3D/CGI, games (personal)",
         caution_note: Some("Harsh on soft faces; best for 3D/games"),
     },
     ModelEntry {
@@ -273,61 +273,12 @@ pub static MODEL_CATALOG: &[ModelEntry] = &[
         license_label: "CC BY-NC-SA 4.0",
         is_non_commercial: true,
         precision_note: "FP32",
-        best_for: "Stills, cleanup, dehalo, denoise",
+        best_for: "Stills, cleanup, dehalo, denoise, 3D/CGI, games",
         caution_note: Some("Harsh on soft faces; best for 3D/games"),
     },
 ];
 
-/// Optional face-restoration add-on model (never a 4x SR model, so it never
-/// appears in the `MODEL` dropdown).
-pub struct FaceModelEntry {
-    pub id: &'static str,
-    pub filename: &'static str,
-    pub display_name: &'static str,
-    pub size_bytes: u64,
-    pub purpose: &'static str,
-    pub url: &'static str,
-    pub sha256: &'static str,
-    /// Upstream license label, e.g. `"MIT"` or `"Apache-2.0"`.
-    pub license_label: &'static str,
-    /// Short plain-English "best for" phrase for the card.
-    pub best_for: &'static str,
-    /// Amber note shown on the card (for example the FFHQ dataset caveat).
-    pub dataset_note: Option<&'static str>,
-}
 
-/// Subfolder of the models directory used for the optional face pack.
-pub const FACE_MODELS_SUBDIR: &str = "faces";
-
-/// Verified face-pack catalog: YuNet detector + GFPGAN v1.4 restorer.
-pub static FACE_MODEL_CATALOG: &[FaceModelEntry] = &[
-    FaceModelEntry {
-        id: "face-yunet",
-        filename: "face_detection_yunet_2026may.onnx",
-        display_name: "Face Finder (YuNet)",
-        size_bytes: 229_738,
-        purpose: "Finds faces and 5 landmarks on the source frame (~0.23 MB).",
-        url: "https://huggingface.co/pollen-robotics/face_detection_yunet_2026may/resolve/main/face_detection_yunet_2026may.onnx",
-        sha256: "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0",
-        license_label: "MIT",
-        best_for: "Face detection, landmarks",
-        dataset_note: None,
-    },
-    FaceModelEntry {
-        id: "face-gfpgan",
-        filename: "gfpgan-v1.4.onnx",
-        display_name: "Face Enhancer (GFPGAN)",
-        size_bytes: 170_362_246,
-        purpose: "Restores eyes, skin and detail on aligned 512×512 face crops (~170 MB).",
-        url: "https://huggingface.co/momoapps/optimix-models/resolve/main/gfpgan-v1.4.onnx",
-        sha256: "6b12e9428c2a0983b2726604f09c4eec9e2e250370c79946a31b139f9befc1ea",
-        license_label: "Apache-2.0",
-        best_for: "Face restoration, eyes, skin",
-        dataset_note: Some(
-            "Trained on FFHQ (CC BY-NC-SA 4.0 dataset compilation). Whether those terms carry over to the weights is unsettled — review before commercial use.",
-        ),
-    },
-];
 
 #[derive(Debug)]
 pub enum DownloadOutcome {
@@ -348,87 +299,6 @@ pub struct DownloadFileResult {
     pub sha256: String,
 }
 
-/// Directory where the optional face pack is downloaded (`models/faces/`).
-pub fn face_models_dir() -> PathBuf {
-    models_dir().join(FACE_MODELS_SUBDIR)
-}
-
-/// Locate an installed face model in the candidate `models/` dirs, checking
-/// `models/faces/` first and a flat file second.
-pub fn face_model_installed_path(entry: &FaceModelEntry) -> Option<PathBuf> {
-    for dir in candidate_models_dirs() {
-        let nested = dir.join(FACE_MODELS_SUBDIR).join(entry.filename);
-        if nested.is_file() {
-            return Some(nested);
-        }
-        let flat = dir.join(entry.filename);
-        if flat.is_file() {
-            return Some(flat);
-        }
-    }
-    None
-}
-
-/// True when `entry` exists on disk.
-pub fn is_face_model_installed(entry: &FaceModelEntry) -> bool {
-    face_model_installed_path(entry).is_some()
-}
-
-/// True when both face-pack models exist under `models_dir/faces/` (or flat
-/// in `models_dir`).
-pub fn face_pack_installed(models_dir: &std::path::Path) -> bool {
-    FACE_MODEL_CATALOG.iter().all(|entry| {
-        models_dir.join(FACE_MODELS_SUBDIR).join(entry.filename).is_file()
-            || models_dir.join(entry.filename).is_file()
-    })
-}
-
-/// Paths `(detector, restorer)` of the installed face pack, if both exist.
-pub fn installed_face_pack_paths() -> Option<(PathBuf, PathBuf)> {
-    let detector = FACE_MODEL_CATALOG.first()?;
-    let detector_path = face_model_installed_path(detector)?;
-    let folder = detector_path.parent()?;
-    for entry in FACE_MODEL_CATALOG.iter().skip(1) {
-        let sibling = folder.join(entry.filename);
-        if sibling.is_file() {
-            return Some((detector_path.clone(), sibling));
-        }
-        if let Some(path) = face_model_installed_path(entry) {
-            return Some((detector_path.clone(), path));
-        }
-    }
-    None
-}
-
-/// Download one face-pack model into `models/faces/` with SHA-256 verification.
-pub fn download_face_model(
-    entry: &FaceModelEntry,
-    cancel: &AtomicBool,
-    mut on_progress: impl FnMut(u64, Option<u64>),
-) -> Result<DownloadOutcome, DownloadError> {
-    let dir = face_models_dir();
-    fs::create_dir_all(&dir)
-        .map_err(|e| DownloadError::Other(format!("create faces dir failed: {e}")))?;
-    let dest = dir.join(entry.filename);
-    let part = dir.join(format!("{}.part", entry.filename));
-    let _ = fs::remove_file(&part);
-
-    let result = download_file(entry.url, &part, cancel, &mut on_progress)?;
-    if cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_file(&part);
-        return Err(DownloadError::Cancelled);
-    }
-    if !sha256_matches(&result.sha256, entry.sha256) {
-        let _ = fs::remove_file(&part);
-        return Err(DownloadError::Other(format!(
-            "SHA-256 mismatch: expected {}, got {}",
-            entry.sha256, result.sha256
-        )));
-    }
-    fs::rename(&part, &dest)
-        .map_err(|e| DownloadError::Other(format!("finalize failed: {e}")))?;
-    Ok(DownloadOutcome::Completed(dest))
-}
 
 pub fn models_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -558,6 +428,8 @@ pub fn zip_entry_matches(entry_name: &str, target: &str) -> bool {
     }
     path.file_name().and_then(|s| s.to_str()) == Some(target)
 }
+
+
 
 pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -857,35 +729,6 @@ mod tests {
     }
 
     #[test]
-    fn face_catalog_sanity() {
-        assert_eq!(FACE_MODEL_CATALOG.len(), 2);
-        let mut ids = std::collections::HashSet::new();
-        let mut filenames = std::collections::HashSet::new();
-        for entry in FACE_MODEL_CATALOG {
-            assert!(entry.url.starts_with("https://"));
-            assert_eq!(entry.sha256.len(), 64);
-            assert!(entry.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-            assert!(ids.insert(entry.id));
-            assert!(filenames.insert(entry.filename));
-            // Face models must never appear in the 4x SR model catalog.
-            assert!(MODEL_CATALOG.iter().all(|sr| sr.filename != entry.filename));
-            assert!(MODEL_CATALOG.iter().all(|sr| sr.id != entry.id));
-            assert!(!entry.license_label.is_empty());
-            assert!(!entry.purpose.is_empty());
-            assert!(entry.size_bytes > 0);
-        }
-        let yunet = FACE_MODEL_CATALOG.iter().find(|e| e.id == "face-yunet").unwrap();
-        assert!(yunet.url.ends_with("face_detection_yunet_2026may.onnx"));
-        assert_eq!(yunet.size_bytes, 229_738);
-        assert_eq!(yunet.license_label, "MIT");
-        let gfpgan = FACE_MODEL_CATALOG.iter().find(|e| e.id == "face-gfpgan").unwrap();
-        assert!(gfpgan.url.ends_with("gfpgan-v1.4.onnx"));
-        assert_eq!(gfpgan.size_bytes, 170_362_246);
-        assert_eq!(gfpgan.license_label, "Apache-2.0");
-        assert!(gfpgan.dataset_note.is_some());
-    }
-
-    #[test]
     fn model_nicknames_unique_and_short() {
         let mut names = std::collections::HashSet::new();
         for entry in MODEL_CATALOG {
@@ -894,20 +737,6 @@ mod tests {
             assert!(names.insert(entry.display_name));
             assert!(!entry.best_for.is_empty());
         }
-        let mut face_names = std::collections::HashSet::new();
-        for entry in FACE_MODEL_CATALOG {
-            assert!(!entry.display_name.is_empty());
-            assert!(entry.display_name.len() <= 28);
-            assert!(face_names.insert(entry.display_name));
-            assert!(!entry.best_for.is_empty());
-        }
-    }
-
-    #[test]
-    fn face_pack_missing_dir_is_not_installed() {
-        let dir = std::env::temp_dir().join("pixlift_face_pack_nonexistent_test_dir");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(!face_pack_installed(&dir));
     }
 
     fn test_entry(tier: ModelTier, min: u32, rec: u32) -> ModelEntry {

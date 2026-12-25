@@ -172,20 +172,10 @@ pub struct Settings {
     pub skipped_update_version: Option<String>,
     #[serde(default)]
     pub recent_scores: Vec<BenchmarkScore>,
-    /// Optional two-stage face restoration (YuNet + GFPGAN v1.4). Off by default.
-    #[serde(default)]
-    pub enhance_faces: bool,
-    /// Face blend strength `0.0..=1.0` (default `0.60`).
-    #[serde(default = "default_face_strength")]
-    pub face_strength: f32,
 }
 
 fn default_true() -> bool {
     true
-}
-
-fn default_face_strength() -> f32 {
-    0.60
 }
 
 fn default_target_resolution() -> TargetResolution {
@@ -212,8 +202,6 @@ impl Default for Settings {
             last_update_check_unix: None,
             skipped_update_version: None,
             recent_scores: Vec::new(),
-            enhance_faces: false,
-            face_strength: 0.60,
         }
     }
 }
@@ -241,11 +229,6 @@ impl Settings {
         }
         if self.grain > 12 {
             self.grain = 12;
-        }
-        if !self.face_strength.is_finite() {
-            self.face_strength = 0.60;
-        } else {
-            self.face_strength = self.face_strength.clamp(0.0, 1.0);
         }
     }
 
@@ -335,8 +318,6 @@ mod tests {
                 elapsed_secs: 1.0,
                 model_short: "m".to_string(),
             }],
-            enhance_faces: true,
-            face_strength: 0.60,
         };
         let json = original.to_json();
         let parsed = Settings::from_json(&json);
@@ -391,19 +372,6 @@ mod tests {
         assert!(s.last_update_check_unix.is_none());
         assert!(s.skipped_update_version.is_none());
         assert!(s.recent_scores.is_empty());
-        assert!(!s.enhance_faces);
-        assert!((s.face_strength - 0.60).abs() < 1e-6);
-    }
-
-    #[test]
-    fn face_strength_is_clamped() {
-        let json = r#"{"last_model_path":null,"scale":4,"tile_size":256,"gpu_choice":"auto","encoder":"auto","crf":18,"blend_strength":1.0,"grain":0,"enhance_faces":true,"face_strength":2.5}"#;
-        let s = Settings::from_json(json);
-        assert!(s.enhance_faces);
-        assert_eq!(s.face_strength, 1.0);
-        let json = r#"{"last_model_path":null,"scale":4,"tile_size":256,"gpu_choice":"auto","encoder":"auto","crf":18,"blend_strength":1.0,"grain":0,"face_strength":-1.0}"#;
-        let s = Settings::from_json(json);
-        assert_eq!(s.face_strength, 0.0);
     }
 
     #[test]
